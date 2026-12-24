@@ -1,22 +1,44 @@
 # third_party
 
-Копии крейтов [pulsar](https://github.com/Morvex885/pulsar) тега `v0.6.1` с правками под
+Копии крейтов [pulsar](https://github.com/Morvex885/pulsar) тега `v0.9.0` с правками под
 `aarch64-linux-android`. Подключены через `[patch]` в `Cargo.toml`; копию и запись `[patch]`
 удалить, когда правка попадёт в тег pulsar.
 
-`pulsar-lan` — копия `satellite/crates/pulsar-lan`:
+`pulsar-esphome` — копия `satellite/crates/pulsar-esphome`, член workspace: её тесты идут в
+`make test` на Linux и в CI (на macOS она не собирается):
 
 - `Cargo.toml`: `pulsar-core` из этого workspace вместо соседнего пути
-- `src/mdns.rs`: свои `RTMGRP_LINK` / `RTMGRP_IPV4_IFADDR` (в libc для Android их нет) и проверки
-  раскладки `ifinfomsg` только там, где libc эту структуру знает
+- `src/server/entities.rs`: select «Clock face» объявляется и обслуживается и без `has_clock` —
+  когда `clock_faces` непуст (`clock_face_listed()`); остальные «часовые» сущности остаются под
+  `has_clock`. Нужно станции со своим экраном вместо часов pulsar-clock
+- `src/types.rs`, `src/server/entities.rs`: `SensorId::WifiSignal` и `Publish::Sensor(WifiSignal)`:
+  устройство публикует уровень сигнала через `publish_sensor`, а диагностика меняет значение только
+  при успешном чтении `/proc/net/wireless` (`wireless_rssi`). На Android в этом файле нет `wlan0`,
+  уровень читает демон через `iw` (`CLAUDE.md`, «Wi-Fi signal»)
+- тесты: «Mini» получает пустые `clock_faces`; добавлены
+  `clock_face_select_needs_the_clock_or_its_own_options`,
+  `a_device_published_rssi_goes_to_subscribers`, `failed_wireless_read_keeps_the_published_rssi`
 
-`pulsar-sendspin` — копия `satellite/crates/pulsar-sendspin` без `src/sink.rs`, `src/gain.rs` и
-`src/bin/` (вывод в ALSA через `pulsar-alsa`, которого на Android нет):
+`pulsar-lan` — копия `satellite/crates/pulsar-lan` без `src/bin/` и `tests/probe_locale.rs`
+(вне `members`: использует netlink и не собирается вне Linux; проверяется только сборкой под
+Android — `make clippy` и `cargo check -p pulsar-max`):
+
+- `Cargo.toml`: `pulsar-core` из этого workspace вместо соседнего пути
+- `src/mdns.rs`: свои `RTMGRP_LINK` / `RTMGRP_IPV4_IFADDR` (в libc для Android их нет); проверки
+  раскладки `ifinfomsg` собраны только вне Android (`cfg(not(target_os = "android"))`), сама копия
+  на macOS не собирается
+
+`pulsar-sendspin` — копия `satellite/crates/pulsar-sendspin` без `src/sink.rs` (вывод в ALSA через
+`pulsar-alsa`, которого на Android нет), `src/gain.rs`, `src/bin/` и `tests/probe_locale.rs`:
 
 - `src/lib.rs`: трейт `AudioOutput` и структура `Written`; `SendspinConfig.output` вместо
   `SendspinConfig.model`
-- `src/service.rs`: звук идёт в `AudioOutput`; время конца звучания приходит от вывода как
-  задержка от текущего момента и переводится в часы библиотеки здесь
+- `src/sink.rs`: новый адаптер — даёт `service.rs` методы удалённого вывода (номера старта звука,
+  отзыв старта, готовность после первого сыгранного кадра, время конца звучания) над
+  `Arc<dyn AudioOutput>`; протокол запросов взят у удалённого `sink.rs`
+- `src/service.rs`: одна строка — `Sink::new(cfg.output.clone())`; тестовый модуль upstream, собранный
+  вокруг ALSA, удалён
+- `src/messages.rs`: удалены сообщения, которые читал только ALSA-вывод
 - `build.rs`: на Android — статические `c++_static` и `c++abi` вместо `libc++_shared.so`, которой
   на станции нет; путь к `CMakeLists.txt` в комментарии
 - `Cargo.toml`: зависимости из этого workspace, без `pulsar-alsa`

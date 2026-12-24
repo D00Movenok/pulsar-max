@@ -29,7 +29,7 @@ use crate::ring::RingHandle;
 use crate::screen::ScreenHandle;
 use crate::settings_file::SettingsFile;
 use crate::wake::WakeHandle;
-use crate::{ESPHOME_SERVICE, VERSION, WAKE_PHRASE};
+use crate::{ESPHOME_SERVICE, VERSION, WAKE_PHRASE, WAKE_WORD_ID};
 
 /// Two seconds of 16 kHz audio: longer than the wake thread's queue, so the pre-roll is complete.
 const PREROLL_SAMPLES: usize = 32_000;
@@ -61,6 +61,8 @@ pub struct Controller {
     pairing_prompt: bool,
     ownership: MusicOwnership,
     screen_choice: ScreenChoice,
+    /// Order of the last accepted Sendspin stream start (as in pulsar).
+    audio_start: u64,
 }
 
 pub struct Fx {
@@ -126,6 +128,7 @@ impl Controller {
             pairing_prompt: false,
             ownership: MusicOwnership::default(),
             screen_choice: ScreenChoice::default(),
+            audio_start: 0,
         }
     }
 
@@ -236,6 +239,9 @@ impl Controller {
         api.publish_switch(SwitchId::Microphones, !self.mics.muted());
         api.publish_binary_sensor(BinarySensorId::HwMicMute, self.mics.hw_muted());
         api.publish_switch(SwitchId::AutoUpdate, false);
+        api.publish_switch(SwitchId::WakeSound, true);
+        api.publish_select(SelectId::ThinkingSound, "Off");
+        api.publish_number(NumberId::AssistGain, 0.0);
         api.publish_switch(SwitchId::NearestAnswers, false);
         let s = &self.settings;
         api.publish_switch(SwitchId::VoiceIndication, s.voice_indication);
@@ -251,6 +257,7 @@ impl Controller {
             current_version: VERSION.into(),
             latest_version: VERSION.into(),
             title: "pulsar-max".into(),
+            release_summary: "".into(),
             release_url: String::new(),
         });
     }
@@ -368,6 +375,10 @@ impl Controller {
                     .api
                     .publish_select(SelectId::MusicViz, self.settings.viz.label());
             }
+            ApiEvent::Select(SelectId::ThinkingSound, _) => {
+                // Behavior arrives in project 5; the state stays factual, not an echo.
+                self.fx.api.publish_select(SelectId::ThinkingSound, "Off");
+            }
             ApiEvent::Select(id, v) => self.fx.api.publish_select(id, &v),
             ApiEvent::MdnsTxtChanged(txt) => {
                 if let Some(m) = &self.mdns {
@@ -387,6 +398,12 @@ impl Controller {
                 self.dialog.on_ha_timer(ev, &mut self.fx);
             }
             ApiEvent::Restart => return Flow::Exit,
+            // v0.9.0 holds HA's wake-word read until it is answered; the station has one model, always active.
+            ApiEvent::ActiveWakeWords { request, .. } => self.fx.api.set_active_wake_words(
+                Some(request),
+                vec![WAKE_WORD_ID.to_owned()],
+                None,
+            ),
             other => debug!("api: {other:?}"),
         }
         Flow::Continue
@@ -436,7 +453,21 @@ impl Controller {
 
     pub fn on_sendspin(&mut self, ev: SendspinEvent) {
         match ev {
-            SendspinEvent::Stream(active) => {
+            SendspinEvent::Stream(order) => {
+                let active = order.is_some();
+                if let Some(order) = order {
+                    // As in pulsar: a start that was superseded or revoked must not touch the screen.
+                    if order <= self.audio_start
+                        || !self
+                            .fx
+                            .sendspin
+                            .as_ref()
+                            .is_some_and(|ss| ss.stream_is_current(order))
+                    {
+                        return;
+                    }
+                    self.audio_start = order;
+                }
                 self.ownership
                     .on_sendspin_stream(active, self.fx.music, pulsar_core::now_ms());
                 if media::sendspin_stops_music(active, self.fx.music) {
@@ -466,6 +497,11 @@ impl Controller {
                     r.set_voice_indication(on);
                 }
             }
+            SwitchId::WakeSound => {
+                // Behavior arrives in project 5; the state stays factual, not an echo.
+                self.fx.api.publish_switch(id, true);
+                return;
+            }
             _ => {}
         }
         self.fx.api.publish_switch(id, on);
@@ -494,6 +530,11 @@ impl Controller {
                 self.settings.followup_s = s;
                 self.dialog.set_followup_duration(s, &mut self.fx);
                 self.fx.api.publish_number(id, s as f32);
+            }
+            NumberId::AssistGain => {
+                // Behavior arrives in project 5; the state stays factual, not an echo.
+                self.fx.api.publish_number(id, 0.0);
+                return;
             }
             _ => {
                 self.fx.api.publish_number(id, v);

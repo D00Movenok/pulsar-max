@@ -4,7 +4,7 @@
 //! 40 Hz–7.6 kHz, loudness, beats → `MusicFrame`).
 //!
 //! sendspin-cpp is only linked in the station builds of the Makefile (cfg `sendspin_ffi`, set by
-//! build.rs); elsewhere `spawn` fails with "sendspin: built without sendspin-cpp".
+//! build.rs); in other builds `spawn` reports that sendspin-cpp is unavailable.
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -17,6 +17,7 @@ use std::sync::Arc;
 mod event;
 #[cfg_attr(not(sendspin_ffi), allow(dead_code))]
 mod hold;
+mod messages;
 #[cfg_attr(not(sendspin_ffi), allow(dead_code))]
 mod music;
 #[cfg_attr(not(sendspin_ffi), allow(dead_code))]
@@ -27,6 +28,8 @@ mod persist;
 mod ffi;
 #[cfg(sendspin_ffi)]
 mod service;
+#[cfg_attr(not(sendspin_ffi), allow(dead_code))]
+mod sink;
 #[cfg(not(sendspin_ffi))]
 mod stub;
 
@@ -85,8 +88,8 @@ pub enum Transport {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SendspinEvent {
-    /// A stream started (true) / ended (false); see `SendspinHandle::streaming`.
-    Stream(bool),
+    /// Начало (`Some` с порядком фронта) или конец (`None`) потока; см. `SendspinHandle::streaming`.
+    Stream(Option<u64>),
     /// The server set the player volume, 0..1.
     Volume(f32),
     /// The server set the player mute.
@@ -141,8 +144,10 @@ mod tests {
         assert_eq!(volume_percent(f32::NAN), 0);
     }
 
+    #[cfg(not(sendspin_ffi))]
     struct NoOutput;
 
+    #[cfg(not(sendspin_ffi))]
     impl AudioOutput for NoOutput {
         fn configure(&self, _rate: u32, _channels: u8, _bits: u8) {}
         fn release(&self) {}
@@ -152,11 +157,9 @@ mod tests {
         }
     }
 
+    #[cfg(not(sendspin_ffi))]
     #[test]
     fn spawn_without_sendspin_cpp_fails() {
-        if cfg!(sendspin_ffi) {
-            return;
-        }
         let cfg = SendspinConfig {
             name: "test".into(),
             product_name: String::new(),
@@ -168,7 +171,10 @@ mod tests {
             port: 0,
         };
         match spawn(cfg, 0.2, false, 1.0) {
-            Err(e) => assert_eq!(e, "sendspin: built without sendspin-cpp"),
+            Err(e) => assert_eq!(
+                e,
+                crate::messages::without_cpp(pulsar_core::i18n::language())
+            ),
             Ok(_) => panic!("spawned without sendspin-cpp"),
         }
     }

@@ -21,6 +21,10 @@ impl SendspinHandle {
         match self.never {}
     }
 
+    pub fn stream_is_current(&self, _order: u64) -> bool {
+        match self.never {}
+    }
+
     pub fn connected(&self) -> bool {
         match self.never {}
     }
@@ -37,7 +41,15 @@ impl SendspinHandle {
         match self.never {}
     }
 
-    pub fn yield_to_local(&self) {
+    pub fn yield_to_local(&self) -> bool {
+        match self.never {}
+    }
+
+    pub fn yield_to_music(&self, _order: u64) {
+        match self.never {}
+    }
+
+    pub fn pause_for_bluetooth(&self, _order: u64) {
         match self.never {}
     }
 
@@ -52,5 +64,5 @@ pub fn spawn(
     _muted: bool,
     _master_gain: f32,
 ) -> Result<(SendspinHandle, UnboundedReceiver<SendspinEvent>), String> {
-    Err("sendspin: built without sendspin-cpp".into())
+    Err(crate::messages::without_cpp(pulsar_core::i18n::language()).into())
 }

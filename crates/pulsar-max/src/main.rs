@@ -35,7 +35,7 @@ use log::{error, info, warn};
 use max_core::identity::{self, FRIENDLY_NAME, MANUFACTURER, MODEL_NAME, PLATFORM};
 use max_core::player_proto::PlayerEvent;
 use pulsar_core::actors;
-use pulsar_esphome::{ApiConfig, DeviceIdentity, WakeWordInfo};
+use pulsar_esphome::{ApiConfig, ApiHandle, DeviceIdentity, SensorId, WakeWordInfo};
 use pulsar_lan::mdns::{self, MdnsService};
 use pulsar_sendspin::SendspinConfig;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -44,6 +44,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use controller::{Controller, Flow, Tick};
 use max_core::dialog::Sounds;
 use max_core::screen::Viz;
+use max_core::wifi::rssi_dbm;
 use max_wake::command::CommandSpotter;
 use max_wake::spotter::Spotter;
 use settings_file::SettingsFile;
@@ -72,6 +73,9 @@ const COMMAND_KIND: &str = "command";
 const STOCK_SOUNDS: &str = "/data/data/com.yandex.io.sdk/files/system/sounds/common";
 const TEARDOWN_SECS: u64 = 5;
 const FIRST_VOLUME_WAIT: Duration = Duration::from_secs(3);
+const IW: &str = "/system/bin/iw";
+const WIFI_PERIOD: Duration = Duration::from_secs(60);
+const WIFI_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     let arg = std::env::args_os().nth(1);
@@ -176,7 +180,6 @@ async fn run(data_dir: &Path) -> u8 {
         .ok();
     let wake_ids: Vec<String> = spotter.iter().map(|_| WAKE_WORD_ID.to_owned()).collect();
     let cfg = ApiConfig {
-        port: API_PORT,
         wake_words: wake_ids
             .iter()
             .map(|id| WakeWordInfo {
@@ -195,9 +198,12 @@ async fn run(data_dir: &Path) -> u8 {
         key_path: Some(data_dir.join("api.key")),
         ..ApiConfig::default()
     };
-    let Ok((api, mut api_events)) = pulsar_esphome::spawn(id, cfg) else {
-        return 1;
+    let listener = match pulsar_esphome::bind(API_PORT) {
+        Ok(l) => l,
+        Err(_) => return 1,
     };
+    let (api, mut api_events) = pulsar_esphome::spawn(id, cfg, listener);
+    let _wifi = WifiTask(spawn_wifi(api.clone()));
     let mdns = match mdns::spawn(name.clone()) {
         Ok(m) => {
             m.add_service(MdnsService {
@@ -345,6 +351,55 @@ async fn first_volume(
         .await
         .ok()
         .flatten()
+}
+
+/// Publishes the Wi-Fi signal level to HA once a minute; a failed `iw` is warned about once
+/// until it works again.
+fn spawn_wifi(api: ApiHandle) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_local(async move {
+        let (mut last, mut failed) = (None, false);
+        loop {
+            let out = tokio::time::timeout(
+                WIFI_TIMEOUT,
+                tokio::process::Command::new(IW)
+                    .kill_on_drop(true)
+                    .args(["dev", "wlan0", "link"])
+                    .output(),
+            )
+            .await;
+            let dbm = out
+                .ok()
+                .and_then(|o| o.ok())
+                .and_then(|o| rssi_dbm(&String::from_utf8_lossy(&o.stdout)));
+            match dbm {
+                Some(dbm) => {
+                    failed = false;
+                    if Some(dbm) != last {
+                        api.publish_sensor(SensorId::WifiSignal, dbm);
+                        last = Some(dbm);
+                    }
+                }
+                None if !failed => {
+                    warn!("wifi: no signal level from {IW}");
+                    failed = true;
+                }
+                None => {}
+            }
+            tokio::time::sleep(WIFI_PERIOD).await;
+        }
+    })
+}
+
+/// The Wi-Fi task holds an `ApiHandle` clone, and the API actor tears down only once every
+/// clone is gone; aborting on drop lets that happen when `run` returns. An aborted local task
+/// is dropped at the next poll of the `LocalSet`, which `actors::join_all` in `main` does
+/// right after `run` returns.
+struct WifiTask(tokio::task::JoinHandle<()>);
+
+impl Drop for WifiTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// io.sdk's own model, read in place: its files may not leave the station (docs/max.md).

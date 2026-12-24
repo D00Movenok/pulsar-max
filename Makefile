@@ -34,7 +34,8 @@ export PULSAR_SS_BUILD := $(CURDIR)/$(SS_BUILD)
 export PULSAR_REQUIRE_SS := 1
 # Host builds of pulsar-sendspin compile its stub, without sendspin-cpp.
 HOST_CARGO := env -u PULSAR_SS_SRC -u PULSAR_SS_BUILD -u PULSAR_REQUIRE_SS cargo --locked
-HOST_CRATES := -p max-core -p max-wake -p pulsar-sendspin
+# pulsar-esphome uses socket and libc calls that exist only on Linux and Android.
+HOST_CRATES := -p max-core -p max-wake -p pulsar-sendspin $(if $(filter Darwin,$(shell uname -s)),,-p pulsar-esphome)
 
 .PHONY: all check fmt clippy test test-helper test-deploy clean distclean ndk
 

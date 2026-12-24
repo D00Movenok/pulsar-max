@@ -254,7 +254,7 @@ dependencies = [
 [[package]]
 name = "pulsar-core"
 version = "0.0.0"
-source = "git+https://github.com/Morvex885/pulsar?tag=v0.6.1#88bd375fab5b719c629f41b76efff5597e3ba034"
+source = "git+https://github.com/Morvex885/pulsar?tag=v0.9.0#459821c522b5063eb8e8b1384f30c2bc3e09f2af"
 dependencies = [
  "libc",
  "log",
@@ -264,7 +264,6 @@ dependencies = [
 [[package]]
 name = "pulsar-esphome"
 version = "0.0.0"
-source = "git+https://github.com/Morvex885/pulsar?tag=v0.6.1#88bd375fab5b719c629f41b76efff5597e3ba034"
 dependencies = [
  "libc",
  "log",

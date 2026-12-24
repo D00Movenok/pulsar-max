@@ -27,6 +27,7 @@ __pycache__/
 .venv/
 *.log
 /.claude/settings.local.json
+/opencode.json
 
 # ~/.gitignore_global ignores CLAUDE.md; this repo keeps it.
 !/CLAUDE.md

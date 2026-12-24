@@ -4,7 +4,7 @@
 //! Threads: the library's protocol task, the player's sync (decode) task and the visualizer's
 //! drain thread are its own; its main loop (`SendspinClient::loop()`) runs on the runtime thread
 //! from the actor's 10 ms tick, so every main loop callback is handled by the actor right after
-//! the call that delivered it. Decoded PCM goes from the sync task straight to the output;
+//! the call that delivered it. Decoded PCM goes from the sync task straight to the ALSA sink;
 //! visualizer frames go from the drain thread straight to the event channel.
 
 use std::cell::Cell;
@@ -15,15 +15,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use log::{debug, error, info, warn};
+use pulsar_core::i18n::language;
 use pulsar_core::{MusicFrame, Timers, actors};
+
+use crate::messages;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::event::{LibEvent, SinkRequest, sink_request};
 use crate::ffi::{self, Client, Codec, Command, Config, Format, Listener, Scale, VisType};
 use crate::hold::{Key, StreamHold};
-use crate::{
-    AudioOutput, SendspinConfig, SendspinEvent, Transport, music, persist, volume_percent,
-};
+use crate::sink::Sink;
+use crate::{SendspinConfig, SendspinEvent, Transport, music, persist, volume_percent};
 
 /// SendspinClient::loop() cadence (sendspin-cpp integration guide).
 const TICK_MS: u64 = 10;
@@ -70,8 +72,8 @@ type SsClient = Client<Ctx>;
 struct Ctx {
     /// Main loop events, delivered inside `Client::run_loop` (or start / drop) and handled by
     /// the actor right after it.
-    events: Mutex<Vec<LibEvent>>,
-    sink: Arc<dyn AudioOutput>,
+    events: Mutex<Vec<(LibEvent, Option<u64>)>>,
+    sink: Sink,
     state_dir: PathBuf,
     tx: UnboundedSender<SendspinEvent>,
     /// false once the owner tears the service down.
@@ -81,21 +83,52 @@ struct Ctx {
     vis_beat: AtomicBool,
 }
 
+impl Ctx {
+    fn revoke_before(self: &Arc<Self>, streaming: &Cell<bool>, order: u64) -> bool {
+        if !self.sink.revoke_before(order) {
+            return false;
+        }
+        // Если sync task уже перестал писать, закрытие PCM всё равно должно выполниться.
+        let ctx = self.clone();
+        tokio::task::spawn_blocking(move || ctx.sink.finish_request());
+        // Не ждём StreamEnd от сервера: допуск к выходу уже закрыт.
+        self.stop_reporting(streaming);
+        true
+    }
+
+    fn cancel_local(self: &Arc<Self>, streaming: &Cell<bool>) -> bool {
+        // Явная остановка отменяет и старт без записанных кадров, и удержанный индикатор.
+        self.revoke_before(streaming, pulsar_core::audio_start_order())
+            || self.stop_reporting(streaming)
+    }
+
+    fn stop_reporting(&self, streaming: &Cell<bool>) -> bool {
+        if !streaming.replace(false) {
+            return false;
+        }
+        let _ = self.tx.send(SendspinEvent::Stream(None));
+        true
+    }
+}
+
 impl Listener for Ctx {
     fn event(&self, ev: LibEvent) {
-        match sink_request(&ev) {
+        let order = match sink_request(&ev) {
             Some(SinkRequest::Configure {
                 rate,
                 channels,
                 bits,
-            }) => self.sink.configure(rate, channels, bits),
-            Some(SinkRequest::Release) => self.sink.release(),
-            None => {}
-        }
+            }) => Some(self.sink.configure(rate, channels, bits)),
+            Some(SinkRequest::Release) => {
+                self.sink.release();
+                None
+            }
+            None => None,
+        };
         self.events
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(ev);
+            .push((ev, order));
     }
 
     fn load_blob(&self, key: &OsStr) -> Option<Vec<u8>> {
@@ -107,13 +140,7 @@ impl Listener for Ctx {
     }
 
     fn audio_write(&self, data: &[u8], timeout_ms: u32) -> (usize, u32, i64) {
-        let w = self.sink.write(data, timeout_ms);
-        let finish_us = if w.played > 0 {
-            ffi::now_us() + w.finish_in_us
-        } else {
-            0
-        };
-        (w.bytes, w.played, finish_us)
+        self.sink.write(data, timeout_ms)
     }
 
     fn loudness(&self, v: u16) {
@@ -157,10 +184,14 @@ pub struct SendspinHandle {
 
 impl SendspinHandle {
     /// На этом динамике играет аудиопоток Sendspin (конец потока без «stopped» сообщается на 1 с
-    /// позже; см. `hold`). Значение меняет актор (колбэки начала/конца потока, обновление группы
-    /// со «stopped», разрыв, найденный в `poll`): сразу после команды геттер отдаёт прежнее.
+    /// позже; см. `hold`). Новый поток учитывается после первой успешной записи кадров в PCM.
     pub fn streaming(&self) -> bool {
         self.streaming.get()
+    }
+
+    /// Проверяет, что записавший кадры PCM ещё принадлежит этому запуску.
+    pub fn stream_is_current(&self, order: u64) -> bool {
+        self.streaming.get() && self.ctx.sink.output_is_current(order)
     }
 
     /// Sendspin-сервер (например, Music Assistant) подключён: атомарный флаг, который пишет поток
@@ -194,25 +225,49 @@ impl SendspinHandle {
             Transport::Previous => (Command::Previous, "previous"),
         };
         let ok = self.client.send_command(c);
+        let lang = language();
         info!(
-            "sendspin: transport {name} {}",
-            if ok {
-                "sent"
-            } else {
-                "not offered by the server"
-            }
+            "{}",
+            messages::transport(
+                lang,
+                name,
+                if ok {
+                    messages::transport_sent(lang)
+                } else {
+                    messages::transport_unavailable(lang)
+                }
+            )
         );
         ok
     }
 
-    /// Another local source took over the speaker: leave the Sendspin group (stops our
-    /// playback, the rest of the group keeps playing). `streaming` changes only with the
-    /// stream end that follows.
-    pub fn yield_to_local(&self) {
-        if !self.streaming.get() {
-            return;
+    /// Явная команда HA освобождает локальный выход и выводит колонку из группы, не
+    /// останавливая остальные колонки. Отменяет даже ещё не начавшуюся запись.
+    pub fn yield_to_local(&self) -> bool {
+        let cancelled = self.ctx.cancel_local(&self.streaming);
+        if cancelled {
+            self.leave_group();
         }
-        info!("sendspin: local playback took over, leaving the group");
+        cancelled
+    }
+
+    /// Передаёт выход более свежему запуску Music, не ставя остальные плееры группы на паузу.
+    pub fn yield_to_music(&self, order: u64) {
+        if self.ctx.revoke_before(&self.streaming, order) {
+            self.leave_group();
+        }
+    }
+
+    /// Bluetooth перехватил динамик. Pause касается всей группы, но не подтверждает
+    /// остановку локального PCM: закрыть его независимо от ответа сервера.
+    pub fn pause_for_bluetooth(&self, order: u64) {
+        if self.ctx.revoke_before(&self.streaming, order) && !self.transport(Transport::Pause) {
+            self.leave_group();
+        }
+    }
+
+    fn leave_group(&self) {
+        info!("{}", messages::took_over(language()));
         self.client.leave();
     }
 
@@ -232,14 +287,14 @@ pub fn spawn(
 ) -> Result<(SendspinHandle, UnboundedReceiver<SendspinEvent>), String> {
     ffi::set_log_level_info();
     if !persist::ensure_dir(&cfg.state_dir) {
-        warn!("sendspin: identity will not persist");
+        warn!("{}", messages::identity_volatile(language()));
     }
     let unpaired = persist::unpaired_access(&cfg.state_dir);
     let (tx, rx) = unbounded_channel();
     let initial_gain = if muted { 0.0 } else { master_gain };
     let ctx = Arc::new(Ctx {
         events: Mutex::new(Vec::new()),
-        sink: cfg.output.clone(),
+        sink: Sink::new(cfg.output.clone()),
         state_dir: cfg.state_dir.clone(),
         tx,
         hooks: AtomicBool::new(true),
@@ -278,26 +333,35 @@ pub fn spawn(
     let started = Client::new(&config, ctx.clone()).filter(|c| match c.start() {
         Some(ok) => ok,
         None => {
-            error!("sendspin: client start threw an exception");
+            error!("{}", messages::start_exception(language()));
             false
         }
     });
     let Some(client) = started else {
-        error!("sendspin: client start failed");
-        return Err("sendspin: client start failed".into());
+        let message = messages::start_failed(language());
+        error!("{message}");
+        return Err(message.into());
     };
     client.set_output_delay_adjustable(true);
     client.update_volume(volume_percent(volume));
     client.update_muted(muted);
+    let lang = language();
     info!(
-        "sendspin: listening on ws://0.0.0.0:{}/sendspin as '{}', client_id {}, unpaired access {}",
-        cfg.port,
-        cfg.name,
-        client.client_id(),
-        if unpaired { "on" } else { "off" }
+        "{}",
+        messages::listening(
+            lang,
+            cfg.port,
+            &cfg.name,
+            client.client_id(),
+            if unpaired {
+                messages::enabled(lang)
+            } else {
+                messages::disabled(lang)
+            }
+        )
     );
     if let Some(tok) = client.pairing_token() {
-        info!("sendspin: pairing token {tok}");
+        info!("{}", messages::pairing_token(language(), tok));
     }
 
     let client = Rc::new(client);
@@ -342,121 +406,151 @@ impl Core {
         }
     }
 
-    fn stream(&self, changed: Option<bool>) {
-        if let Some(active) = changed {
-            self.send(SendspinEvent::Stream(active));
+    fn stream_ended(&self, ended: bool) {
+        if ended {
+            self.send(SendspinEvent::Stream(None));
         }
     }
 
-    fn take_events(&self) -> Vec<LibEvent> {
-        std::mem::take(
+    fn output_ready(&mut self) {
+        if let Some(order) = self.ctx.sink.take_ready_start() {
+            self.hold.ready(&mut self.timers);
+            self.send(SendspinEvent::Stream(Some(order)));
+        }
+    }
+
+    fn dispatch_events(&mut self) {
+        let events = std::mem::take(
             &mut *self
                 .ctx
                 .events
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
-        )
+        );
+        for ev in events {
+            self.event(ev);
+        }
     }
 
-    fn event(&mut self, ev: LibEvent) {
+    fn event(&mut self, (ev, order): (LibEvent, Option<u64>)) {
         match ev {
             LibEvent::Group { playing, name } => {
-                info!(
-                    "sendspin: group {}{}{}",
-                    name.as_deref().unwrap_or("-"),
-                    if playing.is_some() { " state=" } else { "" },
-                    match playing {
-                        Some(true) => "playing",
-                        Some(false) => "stopped",
-                        None => "",
-                    }
-                );
+                let name = name.as_deref().unwrap_or("-");
+                let lang = language();
+                match playing {
+                    Some(true) => info!("{}", messages::group_playing(lang, name)),
+                    Some(false) => info!("{}", messages::group_stopped(lang, name)),
+                    None => info!("{}", messages::group(lang, name)),
+                }
                 if let Some(playing) = playing {
-                    let changed = self.hold.group(playing, &mut self.timers);
-                    self.stream(changed);
+                    let ended = self.hold.group(playing, &mut self.timers);
+                    self.stream_ended(ended);
                 }
             }
-            LibEvent::TimeSync(error) => debug!("sendspin: time sync error {error:.0} us"),
-            LibEvent::PairingStarted(id) => info!("sendspin: pairing started by server {id}"),
-            LibEvent::PairingSucceeded(id) => info!("sendspin: paired with server {id}"),
-            LibEvent::PairingFailed { server_id, reason } => warn!(
-                "sendspin: pairing with {server_id} failed: {}",
-                abort_reason(reason)
-            ),
-            LibEvent::Trust { paired } => info!(
-                "sendspin: connection trust {}",
-                if paired { "paired" } else { "unpaired" }
-            ),
+            LibEvent::TimeSync(error) => debug!("{}", messages::time_sync(language(), error)),
+            LibEvent::PairingStarted(id) => info!("{}", messages::pairing_started(language(), id)),
+            LibEvent::PairingSucceeded(id) => {
+                info!("{}", messages::pairing_succeeded(language(), id))
+            }
+            LibEvent::PairingFailed { server_id, reason } => {
+                let lang = language();
+                warn!(
+                    "{}",
+                    messages::pairing_failed(lang, &server_id, abort_reason(lang, reason))
+                );
+            }
+            LibEvent::Trust { paired } => {
+                let lang = language();
+                info!(
+                    "{}",
+                    if paired {
+                        messages::trust_paired(lang)
+                    } else {
+                        messages::trust_unpaired(lang)
+                    }
+                );
+            }
             LibEvent::PairingCode(code) => {
                 info!(
-                    "sendspin: PAIRING CODE {}-{} (enter it in Music Assistant)",
-                    code.get(..3).unwrap_or(&code),
-                    code.get(3..).unwrap_or("")
+                    "{}",
+                    messages::pairing_code(
+                        language(),
+                        code.get(..3).unwrap_or(&code),
+                        code.get(3..).unwrap_or("")
+                    )
                 );
                 self.send(SendspinEvent::PairingCode(code));
             }
             LibEvent::PairingCodeCleared => {
-                info!("sendspin: pairing code withdrawn");
+                info!("{}", messages::pairing_withdrawn(language()));
                 self.send(SendspinEvent::PairingCode(String::new()));
             }
             LibEvent::PairingWindow(open) => {
                 if open {
-                    info!(
-                        "sendspin: pairing needs confirmation on the device: press the action button"
-                    );
+                    info!("{}", messages::pairing_prompt(language()));
                 }
                 self.send(SendspinEvent::PairingWindow(open));
             }
             LibEvent::StreamStart(None) => {
-                warn!("sendspin: stream start without complete parameters");
+                warn!("{}", messages::missing_stream_params(language()));
             }
             LibEvent::StreamStart(Some(p)) => {
                 info!(
-                    "sendspin: stream start {} {} Hz/{} ch/{} bit",
-                    codec_name(p.codec),
-                    p.rate,
-                    p.channels,
-                    p.bits
+                    "{}",
+                    messages::stream_start(
+                        language(),
+                        codec_name(p.codec),
+                        p.rate,
+                        p.channels,
+                        p.bits
+                    )
                 );
-                // The sink was configured inside the callback (Ctx::event).
-                let changed = self.hold.start(&mut self.timers);
-                self.stream(changed);
+                // Следующий колбэк мог уже остановить или заменить этот PCM.
+                if order.is_some_and(|order| self.ctx.sink.owns_start(order)) {
+                    self.hold.starting();
+                }
             }
             LibEvent::StreamEnd => {
                 // The sink was released inside the callback (Ctx::event).
-                let changed = self.hold.end(&mut self.timers, self.hooks);
-                self.stream(changed);
+                let ended = self.hold.end(&mut self.timers, self.hooks);
+                self.stream_ended(ended);
             }
             LibEvent::Volume(v) => {
-                info!("sendspin: server volume {v}");
+                info!("{}", messages::server_volume(language(), v));
                 self.send(SendspinEvent::Volume(f32::from(v) / 100.0));
             }
             LibEvent::Mute(m) => {
-                info!("sendspin: server mute {}", u8::from(m));
+                info!("{}", messages::server_mute(language(), u8::from(m)));
                 self.send(SendspinEvent::Mute(m));
             }
-            LibEvent::OutputDelay(ms) => info!("sendspin: output delay {ms} ms"),
+            LibEvent::OutputDelay(ms) => info!("{}", messages::output_delay(language(), ms)),
             LibEvent::ControllerState {
                 commands,
                 volume,
                 muted,
             } => debug!(
-                "sendspin: controller state: {commands} commands, group volume {volume}, muted {}",
-                u8::from(muted)
+                "{}",
+                messages::controller_state(language(), commands, volume, u8::from(muted))
             ),
             LibEvent::Metadata { artist, title } => {
                 if artist.is_some() || title.is_some() {
                     info!(
-                        "sendspin: now playing: {} - {}",
-                        artist.as_deref().unwrap_or("?"),
-                        title.as_deref().unwrap_or("?")
+                        "{}",
+                        messages::now_playing(
+                            language(),
+                            artist.as_deref().unwrap_or("?"),
+                            title.as_deref().unwrap_or("?")
+                        )
                     );
                 }
             }
             LibEvent::VisualizerStart { types, rate_max } => {
-                info!("sendspin: visualizer stream start, {types} types, {rate_max} fps");
+                info!(
+                    "{}",
+                    messages::visualizer_start(language(), types, rate_max)
+                );
             }
-            LibEvent::VisualizerEnd => info!("sendspin: visualizer stream end"),
+            LibEvent::VisualizerEnd => info!("{}", messages::visualizer_end(language())),
         }
     }
 }
@@ -477,8 +571,8 @@ impl Actor {
                 key = self.core.timers.next() => match key {
                     Key::Tick => self.poll(),
                     Key::StreamEnd => {
-                        let changed = self.core.hold.finish(&mut self.core.timers);
-                        self.core.stream(changed);
+                        let ended = self.core.hold.finish(&mut self.core.timers);
+                        self.core.stream_ended(ended);
                     }
                 },
                 cmd = cmds.recv() => match cmd {
@@ -493,12 +587,14 @@ impl Actor {
     fn poll(&mut self) {
         if !self.client.run_loop() && !self.loop_failed_logged {
             self.loop_failed_logged = true;
-            error!("sendspin: client loop threw an exception");
+            error!("{}", messages::loop_exception(language()));
         }
-        for ev in self.core.take_events() {
-            self.core.event(ev);
-        }
+        self.core.dispatch_events();
         let c = self.client.is_connected();
+        if c {
+            // Проверяем результат записи задачи синхронизации после колбэков этого тика.
+            self.core.output_ready();
+        }
         if c == self.connected {
             return;
         }
@@ -506,14 +602,17 @@ impl Actor {
         if c {
             let info = self.client.server_info();
             info!(
-                "sendspin: server connected: {} ({})",
-                info.as_ref().map_or("?", |(name, _)| name.as_str()),
-                info.as_ref().map_or("?".into(), |(_, id)| hex_tail(id, 12))
+                "{}",
+                messages::connected(
+                    language(),
+                    info.as_ref().map_or("?", |(name, _)| name.as_str()),
+                    hex_tail(info.as_ref().map_or("?", |(_, id)| id.as_str()), 12)
+                )
             );
         } else {
-            info!("sendspin: server disconnected");
-            let changed = self.core.hold.finish(&mut self.core.timers);
-            self.core.stream(changed);
+            info!("{}", messages::disconnected(language()));
+            let ended = self.core.hold.finish(&mut self.core.timers);
+            self.core.stream_ended(ended);
         }
     }
 
@@ -529,7 +628,7 @@ impl Actor {
                 }
             }
             Cmd::ConfirmPairingWindow => {
-                info!("sendspin: pairing window confirmed by the operator");
+                info!("{}", messages::pairing_confirmed(language()));
                 self.client.confirm_pairing_window();
             }
         }
@@ -545,18 +644,16 @@ impl Actor {
         core.hooks = false;
         core.ctx.hooks.store(false, Relaxed);
         drop(client);
-        for ev in core.take_events() {
-            core.event(ev);
-        }
+        core.dispatch_events();
     }
 }
 
 /// The first `n` characters of an id, "…" if cut.
-fn hex_tail(s: &str, n: usize) -> String {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => format!("{}…", &s[..i]),
-        None => s.to_owned(),
-    }
+fn hex_tail(s: &str, n: usize) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| match s.char_indices().nth(n) {
+        Some((i, _)) => write!(f, "{}…", &s[..i]),
+        None => f.write_str(s),
+    })
 }
 
 fn codec_name(codec: u8) -> &'static str {
@@ -564,78 +661,13 @@ fn codec_name(codec: u8) -> &'static str {
 }
 
 /// sendspin::SendspinPairAbortReason.
-fn abort_reason(r: u8) -> &'static str {
+fn abort_reason(lang: pulsar_core::i18n::Language, r: u8) -> &'static str {
     match r {
-        0 => "attempt_timeout",
-        1 => "concurrent_attempt",
-        2 => "method_not_supported",
-        3 => "pairing_code_mismatch",
-        4 => "user_cancelled",
-        _ => "unknown",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::event::StreamParams;
-
-    /// Accepts audio between configure and release, as an output must.
-    #[derive(Default)]
-    struct Output {
-        active: AtomicBool,
-    }
-
-    impl AudioOutput for Output {
-        fn configure(&self, _rate: u32, _channels: u8, _bits: u8) {
-            self.active.store(true, Relaxed);
-        }
-        fn release(&self) {
-            self.active.store(false, Relaxed);
-        }
-        fn set_gain(&self, _g: f32) {}
-        fn write(&self, data: &[u8], _timeout_ms: u32) -> crate::Written {
-            crate::Written {
-                bytes: data.len(),
-                ..Default::default()
-            }
-        }
-    }
-
-    fn ctx() -> (Ctx, Arc<Output>, UnboundedReceiver<SendspinEvent>) {
-        let (tx, rx) = unbounded_channel();
-        let output = Arc::new(Output::default());
-        let ctx = Ctx {
-            events: Mutex::new(Vec::new()),
-            sink: output.clone(),
-            state_dir: PathBuf::from("/nonexistent"),
-            tx,
-            hooks: AtomicBool::new(true),
-            vis_loudness: AtomicU32::new(0),
-            vis_beat: AtomicBool::new(false),
-        };
-        (ctx, output, rx)
-    }
-
-    // The library's sync task writes its priming silence right after on_stream_start returns,
-    // before the actor runs: the sink must take it by then.
-    #[test]
-    fn stream_callbacks_drive_the_sink_before_the_actor_runs() {
-        let (ctx, output, _rx) = ctx();
-        let accepts_audio = || output.active.load(Relaxed);
-        assert!(!accepts_audio());
-        ctx.event(LibEvent::StreamStart(Some(StreamParams {
-            codec: 0,
-            rate: 48000,
-            channels: 2,
-            bits: 16,
-        })));
-        assert!(accepts_audio());
-        ctx.event(LibEvent::StreamEnd);
-        assert!(!accepts_audio());
-        // Incomplete parameters leave the sink alone, as in C++.
-        ctx.event(LibEvent::StreamStart(None));
-        assert!(!accepts_audio());
-        assert_eq!(ctx.events.lock().unwrap().len(), 3);
+        0 => messages::abort_attempt_timeout(lang),
+        1 => messages::abort_concurrent_attempt(lang),
+        2 => messages::abort_method_not_supported(lang),
+        3 => messages::abort_pairing_code_mismatch(lang),
+        4 => messages::abort_user_cancelled(lang),
+        _ => messages::abort_unknown(lang),
     }
 }

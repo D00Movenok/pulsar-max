@@ -19,11 +19,18 @@ CMake toolchain into `build/sendspin-cpp/` (`make distclean` forgets the sources
 make                      # build/pulsar-max (+ .debug, aarch64-linux-android API 28) and build/helper.dex
                           # (helpers need JDK 17 and the Android SDK: platforms/android-33, build-tools/36.0.0)
 make check                # cargo fmt --check, clippy -D warnings (Android target + host crates), tests
-make test                 # cargo test -p max-core -p max-wake -p pulsar-sendspin (host; Sendspin as a stub)
+make test                 # cargo test -p max-core -p max-wake -p pulsar-sendspin -p pulsar-esphome (host; Sendspin as a stub;
+                          # on macOS without pulsar-esphome: it needs Linux-only socket and libc calls)
 make test-deploy          # deploy/test.sh: supervise.sh and ctl.sh against a fake daemon (host)
 tools/install.sh <station>               # install/update from build/ (writes /odm/etc/init/pulsar-max.rc once)
 tools/install.sh --uninstall <station>   # back to stock, keeps api.key, sendspin/, settings.conf (--purge removes them)
 cargo --locked test -p max-core identity::tests::name_from_sysfs_line   # single test
+sh third_party/sendspin-cpp/fetch.sh && cmake -S third_party/sendspin-cpp -B build/sendspin-cpp-host \
+  && cmake --build build/sendspin-cpp-host --parallel 4   # sendspin-cpp for the host (Linux; sources land in the
+                                                          # ignored src/), then the FFI path of the Sendspin copy:
+PULSAR_SS_SRC="$PWD/third_party/sendspin-cpp/src" PULSAR_SS_BUILD="$PWD/build/sendspin-cpp-host" \
+  cargo --locked clippy -p pulsar-sendspin --all-targets -- -D warnings
+                                                          # (host tests of that path cannot link: -lc++)
 probes/java/build.sh      # Java probe -> probes/java/build/classes.dex (JDK 17, SDK android-33, d8)
 probes/c/build.sh         # C probes (NDK clang) -> probes/c/build/; evgrab <dev> <sec> tests EVIOCGRAB,
                           # tflite_check <lib> <model> loads a model the way io.sdk does and times it,
@@ -76,16 +83,27 @@ and restore it as above.
   and are tested on the macOS host. `crates/pulsar-max` is the Android-only daemon (glue, IO,
   `sys.rs`/`tflite.rs`/`aaudio.rs` FFI); it depends on `pulsar-lan`, which uses netlink and does
   not build off Linux. New logic goes into the host crates with tests; the daemon stays thin.
-- **pulsar as a dependency.** `pulsar-core`, `pulsar-esphome`, `pulsar-lan`, `pulsar-sendspin`
-  come from the pulsar git tag in `Cargo.toml` (`[workspace.dependencies]`). External deps are
-  pinned exactly to the versions of `satellite/Cargo.toml` of that tag; when bumping the tag,
-  re-sync the pins. `pulsar-lan` and `pulsar-sendspin` are overridden by `[patch]` with copies in
-  `third_party/` (Android build fixes; Sendspin's ALSA sink replaced by the `AudioOutput` trait,
-  `third_party/README.md`); keep their diffs minimal and drop them once upstream has the changes.
-  `pulsar-sendspin` is a workspace member so its host tests run (without sendspin-cpp).
-- **Sendspin.** `max-core/src/music_out.rs` is the player's output logic (pulsar's sink contract,
-  finish time from AAudio timestamps, gain ramp) over a `Device` trait, host-tested with a fake;
-  `crates/pulsar-max/src/{aaudio,sendspin}.rs` are the AAudio FFI and the glue.
+- **pulsar as a dependency.** `pulsar-core` comes from the pulsar git tag in `Cargo.toml`
+  (`[workspace.dependencies]`); `pulsar-esphome`, `pulsar-lan` and `pulsar-sendspin` are copies of
+  the same tag under `third_party/`, overridden by `[patch]`. External deps are pinned exactly to
+  the versions of `satellite/Cargo.toml` of that tag; when bumping the tag, re-sync the pins and
+  rebase the three copies. The copies carry Android build fixes and two additions to
+  `pulsar-esphome` (the «Clock face» select without `has_clock`, `SensorId::WifiSignal`; diffs listed
+  in `third_party/README.md`); keep their diffs minimal and drop them once upstream has the changes.
+  `pulsar-esphome` and `pulsar-sendspin` are workspace members so their host tests run (Sendspin as
+  a stub, without sendspin-cpp); `make test` and the host part of `make clippy` cover
+  `pulsar-esphome` only on Linux and in CI (it uses socket and libc calls absent on macOS).
+  `pulsar-lan` is left out of the members: it uses netlink and does not build off Linux, and only
+  its Android build is checked (`make clippy`, `cargo check -p pulsar-max`).
+- **Sendspin.** `max-core/src/music_out.rs` is the player's output logic (pulsar's sink contract, finish time from AAudio timestamps, gain ramp) over a `Device` trait, host-tested with a fake;
+  `crates/pulsar-max/src/{aaudio,sendspin}.rs` are the AAudio FFI and the glue. Between them and
+  `service.rs` sits `third_party/pulsar-sendspin/src/sink.rs`: an adapter that gives the service the
+  sink surface of pulsar v0.9.0 (start-order tokens, revocation, readiness after the first played
+  frames) over `Arc<dyn AudioOutput>`.
+- **Wi-Fi signal.** `/proc/net/wireless` has no `wlan0` line on Android, so the copy of
+  `pulsar-esphome` leaves the sensor to the daemon: `main.rs` runs `/system/bin/iw dev wlan0 link`
+  every 60 s, `max-core/src/wifi.rs` parses the `signal:` line, the level goes out through
+  `publish_sensor(SensorId::WifiSignal, ..)`.
 - **Execution model** follows pulsar's `docs/architecture.md`, "Модель исполнения": one tokio
   `current_thread` runtime with a `LocalSet`, services are actors spawned through
   `pulsar_core::actors` returning non-blocking `Clone` handles plus event receivers; blocking or

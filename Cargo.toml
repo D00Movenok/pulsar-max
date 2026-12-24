@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "third_party/pulsar-sendspin"]
+members = ["crates/*", "third_party/pulsar-esphome", "third_party/pulsar-sendspin"]
 resolver = "3"
 
 [workspace.package]
@@ -10,10 +10,12 @@ publish = false
 # pulsar crates come from an upstream tag; external dependencies are pinned exactly as in
 # satellite/Cargo.toml of that tag, so the build has one version of each.
 [workspace.dependencies]
-pulsar-core = { git = "https://github.com/Morvex885/pulsar", tag = "v0.6.1" }
-pulsar-esphome = { git = "https://github.com/Morvex885/pulsar", tag = "v0.6.1" }
-pulsar-lan = { git = "https://github.com/Morvex885/pulsar", tag = "v0.6.1" }
-pulsar-sendspin = { git = "https://github.com/Morvex885/pulsar", tag = "v0.6.1" }
+pulsar-core = { git = "https://github.com/Morvex885/pulsar", tag = "v0.9.0" }
+pulsar-esphome = { git = "https://github.com/Morvex885/pulsar", tag = "v0.9.0" }
+pulsar-lan = { git = "https://github.com/Morvex885/pulsar", tag = "v0.9.0" }
+pulsar-sendspin = { git = "https://github.com/Morvex885/pulsar", tag = "v0.9.0" }
+# pulsar-esphome's Noise encryption, pinned as in pulsar's satellite/Cargo.toml.
+snow = { version = "=0.10.0", default-features = false, features = ["use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "signal", "process", "io-util", "fs"] }
 log = { version = "=0.4.34", features = ["std"] }
 libc = "=0.2.191"
@@ -22,6 +24,7 @@ cc = "=1.10.0"
 
 # Android fixes for pulsar crates; drop once they are upstream. See third_party/README.md.
 [patch."https://github.com/Morvex885/pulsar"]
+pulsar-esphome = { path = "third_party/pulsar-esphome" }
 pulsar-lan = { path = "third_party/pulsar-lan" }
 pulsar-sendspin = { path = "third_party/pulsar-sendspin" }
 
