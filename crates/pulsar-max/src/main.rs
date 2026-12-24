@@ -10,6 +10,7 @@ mod capture;
 mod controller;
 mod helper;
 mod input;
+mod lux;
 mod player;
 mod replay;
 mod ring;
@@ -43,6 +44,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use controller::{Controller, Flow, Tick};
 use max_core::dialog::Sounds;
+use max_core::lux::SENSOR_NAME;
 use max_core::screen::Viz;
 use max_core::wifi::rssi_dbm;
 use max_wake::command::CommandSpotter;
@@ -179,6 +181,10 @@ async fn run(data_dir: &Path) -> u8 {
         .map_err(|e| warn!("voice commands off: {e}"))
         .ok();
     let wake_ids: Vec<String> = spotter.iter().map(|_| WAKE_WORD_ID.to_owned()).collect();
+    let lux_dir = lux::find();
+    if lux_dir.is_none() {
+        info!("lux: no '{SENSOR_NAME}' sensor");
+    }
     let cfg = ApiConfig {
         wake_words: wake_ids
             .iter()
@@ -191,7 +197,7 @@ async fn run(data_dir: &Path) -> u8 {
         active_wake_words: wake_ids.clone(),
         music_styles: Viz::all().map(|v| v.label().to_owned()).collect(),
         has_clock: false,
-        has_lux: false,
+        has_lux: lux_dir.is_some(),
         has_hw_mic_mute: true,
         has_buttons: true,
         has_auto_brightness: false,
@@ -204,6 +210,10 @@ async fn run(data_dir: &Path) -> u8 {
     };
     let (api, mut api_events) = pulsar_esphome::spawn(id, cfg, listener);
     let _wifi = WifiTask(spawn_wifi(api.clone()));
+    let (lux_tx, mut lux_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
+    if let Some(dir) = lux_dir {
+        lux::spawn(dir, lux_tx);
+    }
     let mdns = match mdns::spawn(name.clone()) {
         Ok(m) => {
             m.add_service(MdnsService {
@@ -311,6 +321,7 @@ async fn run(data_dir: &Path) -> u8 {
                 SpotEvent::Command { phrase } => ctl.on_command(&phrase),
             },
             Some(ev) = ss_events.recv() => ctl.on_sendspin(ev),
+            Some(v) = lux_rx.recv() => ctl.on_lux(v),
             _ = term.recv() => break,
             _ = int.recv() => break,
             _ = hup.recv() => break,

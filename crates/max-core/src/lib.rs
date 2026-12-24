@@ -10,6 +10,7 @@ pub mod identity;
 pub mod inflight;
 pub mod input;
 pub mod ledpattern;
+pub mod lux;
 pub mod media;
 pub mod mic;
 pub mod music_out;

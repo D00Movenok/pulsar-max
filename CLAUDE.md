@@ -104,6 +104,10 @@ and restore it as above.
   `pulsar-esphome` leaves the sensor to the daemon: `main.rs` runs `/system/bin/iw dev wlan0 link`
   every 60 s, `max-core/src/wifi.rs` parses the `signal:` line, the level goes out through
   `publish_sensor(SensorId::WifiSignal, ..)`.
+- **Light sensor.** The station's iio `ltr308als01` is read through `max_core::lux`; `main.rs`
+  polls it every 2 s in a local task and publishes to HA (`SensorId::Illuminance`) by pulsar's
+  rule: the first reading, a change of more than max(1 lx, 10 %), or once a minute. The
+  controller keeps the value for auto-brightness (projects 3–4).
 - **Execution model** follows pulsar's `docs/architecture.md`, "Модель исполнения": one tokio
   `current_thread` runtime with a `LocalSet`, services are actors spawned through
   `pulsar_core::actors` returning non-blocking `Clone` handles plus event receivers; blocking or

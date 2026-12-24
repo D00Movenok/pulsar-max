@@ -7,6 +7,7 @@ use max_core::commands::{
 };
 use max_core::dialog::{Channel, Dialog, Effects, HaTimerEvent, PlayId, Sounds, Timer, Ui, Va};
 use max_core::input::{InputAction, Keypad, Press, knob_turn};
+use max_core::lux::should_publish;
 use max_core::media::{self, HaVolumeEcho, MediaAction, MediaCmd, MediaRequest, Shown, VolumeSync};
 use max_core::mic::Mics;
 use max_core::player_proto::{PlayState, PlayerEvent};
@@ -16,8 +17,8 @@ use max_core::settings::{self, Settings};
 use pulsar_core::Timers;
 use pulsar_esphome::{
     AnnounceRequest, ApiEvent, ApiHandle, BinarySensorId, EventId, MediaCommand,
-    MediaCommandRequest, MediaState, NumberId, SelectId, SwitchId, TimerEvent, UpdateState,
-    VaEvent,
+    MediaCommandRequest, MediaState, NumberId, SelectId, SensorId, SwitchId, TimerEvent,
+    UpdateState, VaEvent,
 };
 use pulsar_lan::mdns::MdnsHandle;
 use pulsar_sendspin::{SendspinEvent, SendspinHandle, Transport};
@@ -63,6 +64,10 @@ pub struct Controller {
     screen_choice: ScreenChoice,
     /// Order of the last accepted Sendspin stream start (as in pulsar).
     audio_start: u64,
+    /// Last reading of the ambient light sensor, kept for auto-brightness (projects 3–4).
+    lux: Option<f32>,
+    /// The level and time of the last lux value published to HA.
+    lux_published: Option<(f32, i64)>,
 }
 
 pub struct Fx {
@@ -129,6 +134,8 @@ impl Controller {
             ownership: MusicOwnership::default(),
             screen_choice: ScreenChoice::default(),
             audio_start: 0,
+            lux: None,
+            lux_published: None,
         }
     }
 
@@ -250,6 +257,9 @@ impl Controller {
         api.publish_number(NumberId::CommandOffset, s.command_offset_ms as f32);
         api.publish_number(NumberId::LedSpeed, 1.0);
         api.publish_select(SelectId::MusicViz, s.viz.label());
+        if let Some(lux) = self.lux {
+            api.publish_sensor(SensorId::Illuminance, round_lux(lux));
+        }
         api.publish_update(&UpdateState {
             in_progress: false,
             has_progress: false,
@@ -449,6 +459,22 @@ impl Controller {
             }
         }
         self.fx.publish_media();
+    }
+
+    /// Illuminance from the sensor task, published by pulsar's rule.
+    pub fn on_lux(&mut self, v: f32) {
+        self.lux = Some(v);
+        let now = pulsar_core::now_ms();
+        let (last, last_ms) = match self.lux_published {
+            Some((l, ms)) => (Some(l), ms),
+            None => (None, now),
+        };
+        if should_publish(v, last, now - last_ms) {
+            self.fx
+                .api
+                .publish_sensor(SensorId::Illuminance, round_lux(v));
+            self.lux_published = Some((v, now));
+        }
     }
 
     pub fn on_sendspin(&mut self, ev: SendspinEvent) {
@@ -771,4 +797,10 @@ fn random() -> u64 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_i64(pulsar_core::now_ms());
     h.finish()
+}
+
+/// Two decimals out: HA shows the f32 artefacts otherwise (1.60000002384186), while the sensor
+/// resolves 0.2 lx.
+fn round_lux(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
 }

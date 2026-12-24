@@ -29,6 +29,7 @@ pulsar поддерживает Buildroot-станции (Миди, Лайт 2, 
   экране — эквалайзер стока. Стиль выбирается в HA («Music visualization»): по умолчанию
   случайный, новый на каждом старте воспроизведения, как у стока. Смена трека в Music Assistant
   стиль не меняет.
+- **Датчик освещённости.** Sensor «Illuminance» в HA, лк.
 - **Музыка.** Станция — медиаплеер HA и Sendspin-плеер для Music Assistant, см.
   [«Music Assistant»](#music-assistant).
 - **Настройки.** «Music visualization», «Voice indication», «Microphone gain», «Follow-up
