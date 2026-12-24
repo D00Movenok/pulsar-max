@@ -1,6 +1,7 @@
 //! Unknown, missing or bad keys keep their default: a build rolled back to `prev/` and a newer one
 //! read each other's file.
 
+use crate::clock::{Clock, Face, Format};
 use crate::dialog::FOLLOWUP_DURATION_MAX_S;
 use crate::screen::Viz;
 
@@ -15,13 +16,18 @@ pub const COMMAND_OFFSET_MAX_MS: i32 = 200;
 /// write, as in pulsar's `state.conf`.
 pub const SAVE_DELAY_MS: u64 = 1000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// `Copy` was dropped for `tz: String`; pass settings by reference or clone explicitly.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub viz: Viz,
     pub voice_indication: bool,
+    pub wake_sound: bool,
     pub mic_gain_db: u32,
     pub followup_s: u32,
     pub command_offset_ms: i32,
+    pub clock: Clock,
+    /// Empty: no time zone set.
+    pub tz: String,
 }
 
 impl Default for Settings {
@@ -29,9 +35,12 @@ impl Default for Settings {
         Self {
             viz: Viz::Random,
             voice_indication: true,
+            wake_sound: true,
             mic_gain_db: DEFAULT_MIC_GAIN_DB,
             followup_s: DEFAULT_FOLLOWUP_S,
             command_offset_ms: 0,
+            clock: Clock::default(),
+            tz: String::new(),
         }
     }
 }
@@ -59,6 +68,7 @@ impl Settings {
                 "voice_indication" => {
                     s.voice_indication = flag(value).unwrap_or(s.voice_indication)
                 }
+                "wake_sound" => s.wake_sound = flag(value).unwrap_or(s.wake_sound),
                 "mic_gain_db" => {
                     s.mic_gain_db = num().and_then(mic_gain_db).unwrap_or(s.mic_gain_db)
                 }
@@ -70,6 +80,10 @@ impl Settings {
                         .and_then(command_offset_ms)
                         .unwrap_or(s.command_offset_ms);
                 }
+                "clock_face" => s.clock.face = Face::parse(value).unwrap_or(s.clock.face),
+                "colon_blink" => s.clock.colon_blink = flag(value).unwrap_or(s.clock.colon_blink),
+                "clock_format" => s.clock.format = Format::parse(value).unwrap_or(s.clock.format),
+                "tz" => s.tz = value.to_string(),
                 _ => {}
             }
         }
@@ -78,13 +92,19 @@ impl Settings {
 
     pub fn serialize(&self) -> String {
         format!(
-            "music_viz={}\nvoice_indication={}\nmic_gain_db={}\nfollowup_duration_s={}\n\
-             command_start_offset_ms={}\n",
+            "music_viz={}\nvoice_indication={}\nwake_sound={}\nmic_gain_db={}\n\
+             followup_duration_s={}\ncommand_start_offset_ms={}\nclock_face={}\ncolon_blink={}\n\
+             clock_format={}\ntz={}\n",
             self.viz.label(),
             u8::from(self.voice_indication),
+            u8::from(self.wake_sound),
             self.mic_gain_db,
             self.followup_s,
             self.command_offset_ms,
+            self.clock.face.label(),
+            u8::from(self.clock.colon_blink),
+            self.clock.format.label(),
+            self.tz,
         )
     }
 }
@@ -105,7 +125,7 @@ impl Store {
     }
 
     pub fn saved(&self) -> Settings {
-        self.saved
+        self.saved.clone()
     }
 
     /// Writes `s` unless it is already on disk. Returns the error to log: only the first one of a
@@ -120,7 +140,7 @@ impl Store {
         }
         match write(&s.serialize()) {
             Ok(()) => {
-                self.saved = *s;
+                self.saved = s.clone();
                 self.failing = false;
                 None
             }
@@ -163,9 +183,12 @@ mod tests {
         Settings {
             viz: Viz::Fixed(Style::BarsCenter),
             voice_indication: false,
+            wake_sound: false,
             mic_gain_db: 0,
             followup_s: 3,
             command_offset_ms: -40,
+            clock: Clock::default(),
+            tz: String::new(),
         }
     }
 
@@ -183,6 +206,7 @@ mod tests {
         let d = Settings::default();
         assert_eq!(d.viz, Viz::Random);
         assert!(d.voice_indication);
+        assert!(d.wake_sound);
         assert_eq!(
             (d.mic_gain_db, d.followup_s, d.command_offset_ms),
             (36, 10, 0)
@@ -222,7 +246,8 @@ mod tests {
     #[test]
     fn bad_values_keep_the_default() {
         let text = "music_viz=Spiral\nvoice_indication=yes\nmic_gain_db=loud\n\
-                    followup_duration_s=NaN\ncommand_start_offset_ms=inf\n";
+                    followup_duration_s=NaN\ncommand_start_offset_ms=inf\n\
+                    clock_face=Huge\ncolon_blink=yes\nclock_format=am\ntz=\n";
         assert_eq!(Settings::parse(text), Settings::default());
     }
 
@@ -266,7 +291,8 @@ mod tests {
     fn a_bad_later_line_keeps_the_earlier_value() {
         let text = format!(
             "{}music_viz=Spiral\nvoice_indication=yes\nmic_gain_db=nan\n\
-             followup_duration_s=x\ncommand_start_offset_ms=inf\n",
+             followup_duration_s=x\ncommand_start_offset_ms=inf\n\
+             clock_face=Huge\ncolon_blink=yes\nclock_format=am\n",
             custom().serialize()
         );
         assert_eq!(Settings::parse(&text), custom());
@@ -316,6 +342,32 @@ mod tests {
         assert_eq!(store.flush(&custom(), |_| Ok::<(), u32>(())), None);
         assert_eq!(store.saved(), custom());
         assert_eq!(store.flush(&Settings::default(), |_| Err(3)), Some(3));
+    }
+
+    #[test]
+    fn the_clock_settings_and_tz_round_trip_and_the_unknown_keeps_defaults() {
+        let d = Settings::default();
+        assert_eq!(d.clock, Clock::default());
+        assert_eq!(d.tz, "");
+        let s = Settings::parse("clock_face=Small\ncolon_blink=0\nclock_format=12h\ntz=MSK-3\n");
+        assert_eq!(s.clock.face, Face::Small);
+        assert!(!s.clock.colon_blink);
+        assert_eq!(s.clock.format, Format::H12);
+        assert_eq!(s.tz, "MSK-3");
+        assert_eq!(
+            Settings::parse("clock_face=Huge\nclock_format=am\n").clock,
+            Clock::default()
+        );
+        assert_eq!(Settings::parse("").clock, Clock::default());
+        let text = Settings::parse("clock_face=Small\n").serialize();
+        assert!(
+            text.contains("voice_indication=1\nwake_sound=1\nmic_gain_db=36\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("clock_face=Small\ncolon_blink=1\nclock_format=24h\ntz=\n"),
+            "{text}"
+        );
     }
 
     #[test]

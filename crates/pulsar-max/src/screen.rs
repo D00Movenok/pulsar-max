@@ -5,12 +5,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use log::{info, warn};
+use max_core::clock::{Clock, Fonts, colon_on, rest};
+use max_core::clockfont::{Font, Size};
 use max_core::screen::{FRAME_BYTES, Frame, ScreenOwner, Source};
 use max_core::spectrogram::{Analyzer, Spectrogram, Spectrum, Style};
 use max_core::spectrum_sync::{MusicChunk, MusicSource, TapFormat};
 
 use crate::aaudio::monotonic_ns;
-use crate::sys::FbMap;
+use crate::sys::{self, FbMap};
 
 const FB_NAME: &str = "YNDX LED screen";
 const SETTLE_NS: i64 = 200_000;
@@ -22,6 +24,42 @@ const SPEAKER_RATE: u32 = 48_000;
 const POLL: Duration = Duration::from_millis(100);
 /// A clock hunt lasts seconds; between its slices the run loop serves the audio feeds.
 const GUARD_SLICE_NS: i64 = 10_000_000;
+const FONT_DIR: &str = "/data/data/com.yandex.io.sdk/files/system/frontal_animation/fonts";
+
+/// The idle picture's settings: the clock face HA picked.
+pub type Rest = Clock;
+
+fn load_font(size: Size) -> Option<Font> {
+    let path = std::path::Path::new(FONT_DIR).join(size.file());
+    let gif = match std::fs::read(&path) {
+        Ok(gif) => gif,
+        Err(e) => {
+            warn!("screen: {}: {e}", path.display());
+            return None;
+        }
+    };
+    match Font::parse(&gif) {
+        Ok(font) => Some(font),
+        Err(e) => {
+            warn!("screen: {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// The station's clock fonts; a missing or broken size stays `None` and its face goes dark.
+fn load_fonts() -> Fonts {
+    Fonts {
+        large: load_font(Size::Large),
+        middle: load_font(Size::Middle),
+        small: load_font(Size::Small),
+    }
+}
+
+fn rest_frame(clock: &Rest, fonts: &Fonts, now: (u8, u8, u16)) -> Option<Frame> {
+    let (hour, minute, ms) = now;
+    rest(clock, fonts, hour, minute, colon_on(clock.colon_blink, ms))
+}
 
 #[derive(Debug)]
 enum Cmd {
@@ -31,6 +69,7 @@ enum Cmd {
         source: Source,
     },
     Hide,
+    Rest(Rest),
     ForeignDraw,
 }
 
@@ -125,10 +164,11 @@ pub fn spawn(inputs: Inputs) -> Option<ScreenHandle> {
         }
     };
     let holder = LockHolder::spawn(&path);
+    let fonts = load_fonts();
     let (tx, rx) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("screen".into())
-        .spawn(move || run(fb, holder, &rx, &inputs))
+        .spawn(move || run(fb, holder, &rx, &inputs, fonts))
         .map_err(|e| warn!("screen: thread: {e}"))
         .ok()?;
     info!("screen: {}", path.display());
@@ -149,6 +189,10 @@ impl ScreenHandle {
 
     pub fn hide(&self) {
         self.send(Cmd::Hide);
+    }
+
+    pub fn rest(&self, rest: Rest) {
+        self.send(Cmd::Rest(rest));
     }
 
     pub fn foreign_draw(&self) {
@@ -259,6 +303,10 @@ struct Screen<'a> {
     last_drawn: Frame,
     holder: Option<LockHolder>,
     overflow_logged: bool,
+    fonts: Fonts,
+    rest: Rest,
+    /// The computed idle picture; `None` — Stock, io.sdk draws its own clock.
+    idle: Option<Frame>,
 }
 
 impl Screen<'_> {
@@ -329,8 +377,27 @@ impl Screen<'_> {
             Cmd::Hide => {
                 self.release_lock();
                 self.set_source(None);
-                if let Some(clock) = self.owner.stop(now_ms(monotonic_ns())) {
-                    self.write(&clock);
+                if self.idle.is_some() {
+                    self.idle = rest_frame(&self.rest, &self.fonts, sys::local_time());
+                    self.owner.set_idle(self.idle);
+                }
+                self.stop_into_idle();
+            }
+            Cmd::Rest(rest) => {
+                self.rest = rest;
+                let music = self.source.is_some();
+                self.idle = rest_frame(&self.rest, &self.fonts, sys::local_time());
+                self.owner.set_idle(self.idle);
+                match (self.idle, music) {
+                    (None, false) if self.owner.showing() => self.hide_idle(),
+                    (Some(f), false) => {
+                        if !self.owner.showing() {
+                            let current = self.read();
+                            self.owner.start(&current);
+                        }
+                        self.show_still(&f);
+                    }
+                    _ => {}
                 }
             }
             Cmd::ForeignDraw => self.owner.foreign_draw(now_ms(monotonic_ns())),
@@ -341,6 +408,60 @@ impl Screen<'_> {
         if let Some(h) = &self.holder {
             h.release();
         }
+    }
+
+    fn show_still(&mut self, f: &Frame) {
+        let current = self.read();
+        if let Some(drawn) = self.owner.frame(now_ms(monotonic_ns()), &current, f) {
+            self.write(&drawn);
+            self.last_drawn = drawn;
+        }
+    }
+
+    /// `stop`'s frame goes back on screen and stays the last drawn frame: the idle picture
+    /// after music, io.sdk's saved clock when `Stock` is chosen.
+    fn stop_into_idle(&mut self) {
+        if let Some(f) = self.owner.stop(now_ms(monotonic_ns())) {
+            self.write(&f);
+            self.last_drawn = f;
+        }
+    }
+
+    fn hide_idle(&mut self) {
+        self.release_lock();
+        self.stop_into_idle();
+    }
+
+    /// How long until the colon blinks; a new minute is caught by the regular poll.
+    fn keep(&mut self) -> Option<Duration> {
+        if self.source.is_some() || !self.owner.showing() || self.idle.is_none() {
+            return None;
+        }
+        let (h, m, ms) = sys::local_time();
+        let next = rest_frame(&self.rest, &self.fonts, (h, m, ms));
+        let until = if self.rest.colon_blink && self.rest.face.size().is_some() {
+            Some(Duration::from_millis(u64::from(if ms < 500 {
+                500 - ms
+            } else {
+                1000 - ms
+            })))
+        } else {
+            None
+        };
+        let Some(f) = next else { return until };
+        let now = now_ms(monotonic_ns());
+        if next != self.idle {
+            self.idle = next;
+            self.owner.set_idle(next);
+        }
+        let current = self.read();
+        if let Some(drawn) = self.owner.frame(now, &current, &f) {
+            self.last_drawn = drawn;
+            if self.in_memory != drawn {
+                self.write(&drawn);
+            }
+        }
+        until
     }
 
     fn watching(&self, ms: i64) -> bool {
@@ -439,7 +560,7 @@ impl Screen<'_> {
     }
 }
 
-fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inputs) {
+fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inputs, fonts: Fonts) {
     // A preempted guard lets the lock holder's next pan push io.sdk's clock itself.
     if let Err(e) = crate::sys::realtime_lowest() {
         warn!("screen: priority: {e}");
@@ -458,6 +579,9 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
         last_drawn: [0; FRAME_BYTES],
         holder,
         overflow_logged: false,
+        fonts,
+        rest: Rest::default(),
+        idle: None,
     };
     let mut audio_open = true;
     loop {
@@ -499,11 +623,18 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
             screen.guard_until(end_ns.min(ns + GUARD_SLICE_NS), tick);
             continue;
         }
+        let rest_until = screen.keep();
+        // keep() has just fed the owner: its windows are only known now.
+        let ms = now_ms(monotonic_ns());
+        let watch = screen.owner.watch(ms);
+        if watch.as_ref().is_some_and(|w| w.contains(&ms)) {
+            continue;
+        }
         let until_watch = watch
             .filter(|w| w.start > ms)
             .map(|w| Duration::from_millis(u64::try_from(w.start - ms).unwrap_or(0)));
         let until_tick = tick.map(|t| Duration::from_nanos(u64::try_from(t - ns).unwrap_or(0)));
-        let wait = [until_watch, until_tick]
+        let wait = [until_watch, until_tick, rest_until]
             .into_iter()
             .flatten()
             .fold(POLL, Duration::min);

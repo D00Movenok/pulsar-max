@@ -139,6 +139,9 @@ const HUNT_MS: i64 = CLOCK_PERIOD_MS + WATCH_AFTER_MS;
 const RETURN_HUNT_MS: i64 = 2_500;
 /// io.sdk silent, or rewriting the very bytes we show: a hunt has nothing to catch.
 const HUNT_EVERY_MS: i64 = 5_000;
+/// A hunt that has caught nothing this long watches a screen io.sdk leaves alone (our blank
+/// against its blank); spinning through further windows costs a quarter of a core.
+const HUNT_PATIENCE_MS: i64 = 6_100;
 const GRID_STALE_MS: i64 = 5_000;
 const FOREIGN_DRAW_MS: i64 = crate::ring::VOLUME_MS as i64;
 /// Without fresh frames (a capture stall) io.sdk's clock may come back instead of a frozen frame.
@@ -164,11 +167,17 @@ pub struct ScreenOwner {
     hunt_until_ms: i64,
     yield_until_ms: i64,
     fed_ms: Option<i64>,
+    /// The idle picture: while it is set, music ends into it and the screen stays ours.
+    idle: Option<Frame>,
 }
 
 impl ScreenOwner {
     pub fn showing(&self) -> bool {
         self.showing
+    }
+
+    pub fn set_idle(&mut self, idle: Option<Frame>) {
+        self.idle = idle;
     }
 
     pub fn start(&mut self, current: &Frame) {
@@ -227,7 +236,7 @@ impl ScreenOwner {
         if now_ms >= start + HUNT_MS {
             start += HUNT_EVERY_MS;
         }
-        Some(start..start + HUNT_MS)
+        (start < from + HUNT_PATIENCE_MS).then_some(start..start + HUNT_MS)
     }
 
     fn next_tick(tick: i64, now_ms: i64) -> i64 {
@@ -371,6 +380,16 @@ impl ScreenOwner {
     pub fn stop(&mut self, now_ms: i64) -> Option<Frame> {
         if !self.showing {
             return None;
+        }
+        if let Some(idle) = self.idle {
+            // Music ended over a still picture: the screen stays ours, the picture replaces the frame.
+            self.ours = Some(idle);
+            if now_ms < self.yield_until_ms {
+                return None;
+            }
+            // We put the picture back ourselves: say so, or our own write reads as io.sdk's draw.
+            self.seen = Some(idle);
+            return Some(idle);
         }
         self.showing = false;
         self.seen = None;
@@ -574,6 +593,71 @@ mod tests {
         assert_eq!(s.frame(40, &frame(5), &frame(6)), Some(frame(6)));
         assert_eq!(s.stop(80), Some(clock));
         assert!(!s.showing());
+    }
+
+    #[test]
+    fn music_over_an_idle_picture_ends_in_the_picture() {
+        let mut s = ScreenOwner::default();
+        let (clock, idle) = (frame(1), frame(7));
+        s.set_idle(Some(idle));
+        s.start(&clock);
+        assert_eq!(s.frame(0, &clock, &idle), Some(idle));
+        assert_eq!(s.frame(40, &idle, &frame(5)), Some(frame(5)), "music");
+        assert_eq!(s.stop(80), Some(idle));
+        assert!(s.showing(), "the screen stays ours");
+        assert_eq!(
+            s.frame(900, &idle, &idle),
+            Some(idle),
+            "keep: fed like a frame"
+        );
+        assert_eq!(
+            s.guard(1_040, &clock),
+            Some(idle),
+            "io.sdk's clock is pushed out"
+        );
+    }
+
+    #[test]
+    fn stock_gives_the_screen_back_to_iosdk() {
+        let mut s = ScreenOwner::default();
+        s.set_idle(Some(frame(7)));
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(7));
+        s.set_idle(None);
+        assert_eq!(s.stop(2_000), Some(frame(1)));
+        assert!(!s.showing());
+    }
+
+    #[test]
+    fn a_picture_set_during_a_yield_applies_after_it() {
+        let mut s = ScreenOwner::default();
+        s.set_idle(Some(frame(7)));
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(7));
+        s.foreign_draw(100);
+        assert_eq!(s.stop(200), None, "io.sdk's knob animation has the screen");
+        assert!(s.showing());
+        assert_eq!(s.frame(500, &frame(40), &frame(8)), None, "still yielding");
+        s.set_idle(Some(frame(8)));
+        assert_eq!(s.frame(1_400, &frame(40), &frame(8)), Some(frame(8)));
+    }
+
+    #[test]
+    fn the_picture_returned_by_stop_is_not_mistaken_for_a_foreign_draw() {
+        let mut s = ScreenOwner::default();
+        let (clock, idle) = (frame(1), frame(7));
+        s.set_idle(Some(idle));
+        s.start(&clock);
+        s.frame(0, &idle, &idle);
+        s.frame(40, &idle, &frame(5));
+        assert_eq!(
+            s.guard(60, &clock),
+            Some(frame(5)),
+            "io.sdk's tick is pushed out"
+        );
+        assert_eq!(s.stop(80), Some(idle));
+        // Right after a catch io.sdk counts as animating: our own picture must not look like its frame.
+        assert_eq!(s.frame(100, &idle, &idle), Some(idle));
     }
 
     #[test]
@@ -1209,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hunt_that_catches_nothing_rests_and_retries() {
+    fn a_hunt_that_catches_nothing_gives_up() {
         let mut s = ScreenOwner::default();
         s.start(&frame(1));
         s.frame(0, &frame(1), &frame(5));
@@ -1217,17 +1301,37 @@ mod tests {
         assert_eq!(s.watch(1_024), Some(0..1_025));
         assert_eq!(s.watch(1_025), Some(5_000..6_025));
         s.frame(4_990, &frame(5), &frame(5));
-        assert_eq!(s.watch(5_000), Some(5_000..6_025));
+        assert_eq!(s.watch(5_000), Some(5_000..6_025), "one retry");
         s.frame(6_100, &frame(5), &frame(5));
-        assert_eq!(s.watch(6_100), Some(10_000..11_025));
-        s.frame(7_000, &frame(2), &frame(5));
         assert_eq!(
-            s.watch(7_000),
-            Some(7_000..8_025),
+            s.watch(6_100),
+            None,
+            "nothing to hunt: the screen is left alone"
+        );
+        s.frame(11_000, &frame(5), &frame(5));
+        assert_eq!(s.watch(11_000), None);
+        s.frame(13_000, &frame(2), &frame(5));
+        assert_eq!(
+            s.watch(13_000),
+            Some(13_000..14_025),
             "a change seen by the draw starts a new hunt"
         );
-        s.frame(8_025, &frame(3), &frame(5));
-        assert_eq!(s.watch(8_025), Some(8_025..9_050), "and so at its end");
+    }
+
+    #[test]
+    fn a_running_hunt_outlives_the_patience() {
+        // A slow io.sdk animation changes the screen every second for six seconds: the hunt it
+        // keeps alive runs its full length although no clock was ever caught.
+        let mut s = ScreenOwner::default();
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(5));
+        for k in 1u8..=6 {
+            let at = i64::from(k) * 1_000;
+            s.frame(at - 10, &frame(5), &frame(5));
+            s.guard(at, &frame(20 + k));
+        }
+        s.frame(6_190, &frame(5), &frame(5));
+        assert_eq!(s.watch(6_200), Some(0..7_025));
     }
 
     fn with_rhythm() -> ScreenOwner {

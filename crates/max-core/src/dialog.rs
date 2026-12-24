@@ -302,6 +302,12 @@ impl Dialog {
         self.update_ui(fx);
     }
 
+    /// The «Wake sound» switch: `None` silences the start earcon; the cancel, error and timer
+    /// sounds stay.
+    pub fn set_start_earcon(&mut self, url: Option<String>) {
+        self.sounds.start = url;
+    }
+
     pub fn button(&mut self, fx: &mut impl Effects) {
         if self.timer_ringing {
             self.stop_timer_ring(fx);
@@ -2322,6 +2328,32 @@ mod tests {
         r.button();
         assert_eq!(r.phase(), Phase::Listening);
         assert!(r.fx.plays().is_empty());
+    }
+
+    #[test]
+    fn wake_sound_off_silences_only_the_start_earcon() {
+        let mut r = Rig::loud();
+        r.d.set_start_earcon(None);
+        r.button();
+        assert_eq!(r.phase(), Phase::Listening);
+        assert!(
+            r.fx.plays().is_empty(),
+            "no start earcon while the switch is off"
+        );
+        let mut r = Rig::loud();
+        r.d.set_start_earcon(Some(START.into()));
+        r.button();
+        assert_eq!(r.fx.plays().len(), 1, "back on: the start earcon plays");
+        let mut r = Rig::loud();
+        r.d.set_start_earcon(None);
+        r.run_started();
+        r.button();
+        assert_eq!(r.phase(), Phase::Idle);
+        assert_eq!(
+            r.fx.plays(),
+            vec![sound(CANCEL)],
+            "only the start earcon is silenced"
+        );
     }
 
     #[test]

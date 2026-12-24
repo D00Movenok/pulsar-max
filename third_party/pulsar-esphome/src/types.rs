@@ -68,6 +68,10 @@ pub struct ApiConfig {
     /// clock_show_text / clock_show_face, их состояния не отправляются. Select «Clock face»
     /// объявляется и без часов (при непустом `clock_faces`).
     pub has_clock: bool,
+    /// pulsar-max patch: with has_clock, the Clock display switch, Clock brightness number and
+    /// Clock music select stay unlisted, and so do the Clock spoken numbers switch, Clock text
+    /// speed number, Clock text and the clock_show_* actions until their stages.
+    pub clock_core_only: bool,
     /// false: no Illuminance sensor or lux states.
     pub has_lux: bool,
     /// false: no Clock auto brightness switch or its states (listed only with `has_clock` as
@@ -102,6 +106,7 @@ impl Default for ApiConfig {
             zigbee_modes: Vec::new(),
             bluetooth: false,
             has_clock: true,
+            clock_core_only: false,
             has_lux: true,
             has_hw_mic_mute: true,
             has_buttons: true,

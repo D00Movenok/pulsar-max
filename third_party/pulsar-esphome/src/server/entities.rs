@@ -296,11 +296,16 @@ impl Server {
         self.send_msg(id, msg::DEVICE_CAPS_RESP, &w);
     }
 
+    /// pulsar-max patch: with clock_core_only the Clock display switch, Clock brightness number,
+    /// Clock music select, Clock spoken numbers switch, Clock text speed number and Clock text act
+    /// as without has_clock.
     fn switch_listed(&self, id: SwitchId) -> bool {
         match id {
-            SwitchId::Clock | SwitchId::ClockColonBlink => self.cfg.has_clock,
+            SwitchId::Clock | SwitchId::ClockSpokenNumbers => {
+                self.cfg.has_clock && !self.cfg.clock_core_only
+            }
+            SwitchId::ClockColonBlink => self.cfg.has_clock,
             SwitchId::ClockAutoBrightness => self.cfg.has_clock && self.cfg.has_auto_brightness,
-            SwitchId::ClockSpokenNumbers => self.cfg.has_clock,
             SwitchId::Microphones
             | SwitchId::AutoUpdate
             | SwitchId::NearestAnswers
@@ -524,7 +529,7 @@ impl Server {
                 cfg,
             ));
         }
-        if self.cfg.has_clock {
+        if self.cfg.has_clock && !self.cfg.clock_core_only {
             out.push(select(
                 "clock_music",
                 key::SELECT_CLOCK_MUSIC,
@@ -533,6 +538,8 @@ impl Server {
                 &self.cfg.clock_music_styles,
                 cfg,
             ));
+        }
+        if self.cfg.has_clock {
             out.push(select(
                 "clock_format",
                 key::SELECT_CLOCK_FORMAT,
@@ -578,7 +585,7 @@ impl Server {
             w.u32(10, STATE_CLASS_MEASUREMENT, false);
             out.push((msg::LIST_SENSOR, w));
         }
-        if self.cfg.has_clock {
+        if self.cfg.has_clock && !self.cfg.clock_core_only {
             out.push(number(
                 "clock_brightness",
                 key::NUMBER_CLOCK_BRI,
@@ -675,7 +682,9 @@ impl Server {
                 "mdi:bluetooth",
             ));
         }
-        if self.cfg.has_clock {
+        // pulsar-max patch: with clock_core_only the Clock text speed number and Clock text stay
+        // unlisted too.
+        if self.cfg.has_clock && !self.cfg.clock_core_only {
             out.push(number(
                 "clock_text_speed",
                 key::NUMBER_CLOCK_SCROLL,
@@ -743,7 +752,8 @@ impl Server {
             }
             (msg::LIST_SERVICES, w)
         };
-        if self.cfg.has_clock {
+        // pulsar-max patch: the clock_show_* actions stay unlisted until their stage.
+        if self.cfg.has_clock && !self.cfg.clock_core_only {
             out.push(action(
                 "clock_show_text",
                 key::ACTION_CLOCK_TEXT,
@@ -910,6 +920,7 @@ impl Server {
     pub(super) fn send_all_states(&mut self, id: u64) {
         let to = Some(id);
         let (has_clock, has_lux) = (self.cfg.has_clock, self.cfg.has_lux);
+        let core_only = self.cfg.clock_core_only;
         let c = &self.cache;
         let (mic, clock, auto_bri, spoken, auto, nearest, voice, wake_sound, bt, hw) = (
             c.sw_microphones,
@@ -958,7 +969,7 @@ impl Server {
         if has_lux {
             self.send_float(msg::SENSOR_STATE, key::SENSOR_LUX, lux, to);
         }
-        if has_clock {
+        if has_clock && !core_only {
             self.send_float(msg::NUMBER_STATE, key::NUMBER_CLOCK_BRI, bri, to);
         }
         self.send_light(to);
@@ -974,7 +985,8 @@ impl Server {
             true,
             to,
         );
-        if has_clock {
+        // pulsar-max patch: no states for the hidden Clock text speed and Clock text.
+        if has_clock && !core_only {
             self.send_float(msg::NUMBER_STATE, key::NUMBER_CLOCK_SCROLL, scroll, to);
             self.send_cached_str(msg::TEXT_STATE, key::TEXT_CLOCK, |c| &c.clock_text, to);
         }
@@ -1031,13 +1043,15 @@ impl Server {
                 to,
             );
         }
-        if has_clock {
+        if has_clock && !core_only {
             self.send_cached_str(
                 msg::SELECT_STATE,
                 key::SELECT_CLOCK_MUSIC,
                 |c| &c.clock_music,
                 to,
             );
+        }
+        if has_clock {
             self.send_cached_str(
                 msg::SELECT_STATE,
                 key::SELECT_CLOCK_FORMAT,
@@ -1105,7 +1119,8 @@ impl Server {
         let on = self.states_on();
         // Entities the device does not list get no states; the config is fixed for the process,
         // so most of them skip the cache too (the clock text and the switches other than the
-        // clock's are still cached).
+        // clock's are still cached; pulsar-max patch: under clock_core_only the hidden clock
+        // entities skip it as well).
         let (has_clock, has_lux) = (self.cfg.has_clock, self.cfg.has_lux);
         let switch_listed = match &p {
             Publish::Switch(id, _) => self.switch_listed(*id),
@@ -1122,7 +1137,10 @@ impl Server {
                 }
             }
             Publish::Switch(id, v) => {
-                if id == SwitchId::Clock && !self.cfg.has_clock {
+                // pulsar-max patch: the Clock spoken numbers switch joins the display switch.
+                if matches!(id, SwitchId::Clock | SwitchId::ClockSpokenNumbers)
+                    && (!has_clock || self.cfg.clock_core_only)
+                {
                     return;
                 }
                 let (s, key) = match id {
@@ -1181,8 +1199,9 @@ impl Server {
                 }
             }
             Publish::Number(id, v) => {
+                // pulsar-max patch: the Clock text speed number joins the brightness number.
                 if matches!(id, NumberId::ClockBrightness | NumberId::ClockScroll)
-                    && !self.cfg.has_clock
+                    && (!has_clock || self.cfg.clock_core_only)
                 {
                     return;
                 }
@@ -1214,7 +1233,11 @@ impl Server {
                 }
             }
             Publish::Text(TextId::ClockText, v) => {
-                if on && has_clock {
+                // pulsar-max patch: the hidden Clock text skips the cache too.
+                if !has_clock || self.cfg.clock_core_only {
+                    return;
+                }
+                if on {
                     self.send_str(msg::TEXT_STATE, key::TEXT_CLOCK, &v, true, None);
                 }
                 self.cache.clock_text = StrState { has: true, v };
@@ -1223,8 +1246,10 @@ impl Server {
                 if id == SelectId::ClockFace && !self.clock_face_listed() {
                     return;
                 }
-                if matches!(id, SelectId::ClockMusic | SelectId::ClockFormat) && !self.cfg.has_clock
-                {
+                if id == SelectId::ClockMusic && (!has_clock || self.cfg.clock_core_only) {
+                    return;
+                }
+                if matches!(id, SelectId::ClockFormat) && !has_clock {
                     return;
                 }
                 if id == SelectId::CaseColor && self.cfg.case_colors.len() <= 1 {

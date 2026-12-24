@@ -43,6 +43,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use controller::{Controller, Flow, Tick};
+use max_core::clock::{Face, Format};
 use max_core::dialog::Sounds;
 use max_core::lux::SENSOR_NAME;
 use max_core::screen::Viz;
@@ -196,7 +197,10 @@ async fn run(data_dir: &Path) -> u8 {
             .collect(),
         active_wake_words: wake_ids.clone(),
         music_styles: Viz::all().map(|v| v.label().to_owned()).collect(),
-        has_clock: false,
+        has_clock: true,
+        clock_faces: Face::all().map(|f| f.label().to_owned()).collect(),
+        clock_formats: Format::all().map(|f| f.label().to_owned()).collect(),
+        clock_core_only: true,
         has_lux: lux_dir.is_some(),
         has_hw_mic_mute: true,
         has_buttons: true,
@@ -204,6 +208,13 @@ async fn run(data_dir: &Path) -> u8 {
         key_path: Some(data_dir.join("api.key")),
         ..ApiConfig::default()
     };
+    // set_tz writes the process environment: done before the daemon starts its threads, so no
+    // reader of the environment or the local time can race it or keep the station's zone cached.
+    let settings = SettingsFile::load(data_dir.join(SETTINGS_FILE));
+    let stored = settings.stored();
+    if !stored.tz.is_empty() {
+        pulsar_core::tz::set_tz(&stored.tz);
+    }
     let listener = match pulsar_esphome::bind(API_PORT) {
         Ok(l) => l,
         Err(_) => return 1,
@@ -287,7 +298,6 @@ async fn run(data_dir: &Path) -> u8 {
     let (capture, mut audio) = capture::spawn(dex, wake_audio, screen_feed);
     let (_input, mut keys) = input::spawn();
     let ring = ring::spawn();
-    let settings = SettingsFile::load(data_dir.join(SETTINGS_FILE));
     let mut ctl = Controller::new(api, player, mdns, sounds, wake, ring, sendspin, settings);
     ctl.set_screen(screen);
     for ev in early_player {

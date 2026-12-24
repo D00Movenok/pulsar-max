@@ -4,6 +4,8 @@
 
 pub mod audio;
 pub mod backoff;
+pub mod clock;
+pub mod clockfont;
 pub mod commands;
 pub mod dialog;
 pub mod identity;

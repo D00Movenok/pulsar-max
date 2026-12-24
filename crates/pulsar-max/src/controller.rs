@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use log::{debug, info, warn};
 use max_core::audio::{SentAudio, apply_gain, gain_from_db};
+use max_core::clock::{Face, Format};
 use max_core::commands::{
     MusicAction, MusicOp, MusicOwnership, MusicState, TransportCmd, command_of, music_ops,
 };
@@ -64,10 +65,12 @@ pub struct Controller {
     screen_choice: ScreenChoice,
     /// Order of the last accepted Sendspin stream start (as in pulsar).
     audio_start: u64,
-    /// Last reading of the ambient light sensor, kept for auto-brightness (projects 3–4).
+    /// Last reading of the ambient light sensor, published to HA as Illuminance.
     lux: Option<f32>,
     /// The level and time of the last lux value published to HA.
     lux_published: Option<(f32, i64)>,
+    /// The original start-earcon URL: the «Wake sound» switch needs it back when re-enabled.
+    start_earcon: Option<String>,
 }
 
 pub struct Fx {
@@ -104,8 +107,14 @@ impl Controller {
         if let Some(r) = &ring {
             r.set_voice_indication(settings.voice_indication);
         }
+        let start_earcon = sounds.start.clone();
+        let mut dialog = Dialog::new(settings.followup_s, sounds.clone());
+        // The saved «Wake sound» choice survives the restart.
+        if !settings.wake_sound {
+            dialog.set_start_earcon(None);
+        }
         Self {
-            dialog: Dialog::new(settings.followup_s, sounds.clone()),
+            dialog,
             fx: Fx {
                 api,
                 player,
@@ -136,11 +145,20 @@ impl Controller {
             audio_start: 0,
             lux: None,
             lux_published: None,
+            start_earcon,
         }
     }
 
     pub fn set_screen(&mut self, screen: Option<ScreenHandle>) {
         self.fx.screen = screen;
+        self.apply_clock();
+    }
+
+    /// The persisted clock settings drive the screen thread's idle picture.
+    fn apply_clock(&mut self) {
+        if let Some(s) = &self.fx.screen {
+            s.rest(self.settings.clock);
+        }
     }
 
     /// `restart`: a new playback began (io.sdk's spectrum start).
@@ -246,7 +264,7 @@ impl Controller {
         api.publish_switch(SwitchId::Microphones, !self.mics.muted());
         api.publish_binary_sensor(BinarySensorId::HwMicMute, self.mics.hw_muted());
         api.publish_switch(SwitchId::AutoUpdate, false);
-        api.publish_switch(SwitchId::WakeSound, true);
+        api.publish_switch(SwitchId::WakeSound, self.settings.wake_sound);
         api.publish_select(SelectId::ThinkingSound, "Off");
         api.publish_number(NumberId::AssistGain, 0.0);
         api.publish_switch(SwitchId::NearestAnswers, false);
@@ -257,6 +275,9 @@ impl Controller {
         api.publish_number(NumberId::CommandOffset, s.command_offset_ms as f32);
         api.publish_number(NumberId::LedSpeed, 1.0);
         api.publish_select(SelectId::MusicViz, s.viz.label());
+        api.publish_select(SelectId::ClockFace, s.clock.face.label());
+        api.publish_select(SelectId::ClockFormat, s.clock.format.label());
+        api.publish_switch(SwitchId::ClockColonBlink, s.clock.colon_blink);
         if let Some(lux) = self.lux {
             api.publish_sensor(SensorId::Illuminance, round_lux(lux));
         }
@@ -373,6 +394,44 @@ impl Controller {
             }
             ApiEvent::Announce(req) => self.on_announce(req),
             ApiEvent::MediaCommand(req) => self.on_media_command(req),
+            ApiEvent::Select(SelectId::ClockFace, v) => {
+                if let Some(face) = Face::parse(&v) {
+                    self.settings.clock.face = face;
+                    self.store_settings();
+                    self.apply_clock();
+                }
+                self.fx
+                    .api
+                    .publish_select(SelectId::ClockFace, self.settings.clock.face.label());
+            }
+            ApiEvent::Select(SelectId::ClockFormat, v) => {
+                if let Some(format) = Format::parse(&v) {
+                    self.settings.clock.format = format;
+                    self.store_settings();
+                    self.apply_clock();
+                }
+                self.fx
+                    .api
+                    .publish_select(SelectId::ClockFormat, self.settings.clock.format.label());
+            }
+            ApiEvent::Switch(SwitchId::ClockColonBlink, on) => {
+                self.settings.clock.colon_blink = on;
+                self.store_settings();
+                self.apply_clock();
+                self.fx.api.publish_switch(SwitchId::ClockColonBlink, on);
+            }
+            ApiEvent::Time { posix_tz, .. } => {
+                // set_tz writes the environment: only when HA's zone really changes. A line break would
+                // inject keys into settings.conf on the next load.
+                if !posix_tz.is_empty()
+                    && posix_tz != self.settings.tz
+                    && !posix_tz.contains(['\n', '\r', '\0'])
+                {
+                    pulsar_core::tz::set_tz(&posix_tz);
+                    self.settings.tz = posix_tz;
+                    self.store_settings();
+                }
+            }
             ApiEvent::Switch(id, on) => self.on_switch(id, on),
             ApiEvent::Number(id, v) => self.on_number(id, v),
             ApiEvent::Select(SelectId::MusicViz, v) => {
@@ -524,8 +583,11 @@ impl Controller {
                 }
             }
             SwitchId::WakeSound => {
-                // Behavior arrives in project 5; the state stays factual, not an echo.
-                self.fx.api.publish_switch(id, true);
+                self.settings.wake_sound = on;
+                self.store_settings();
+                let url = if on { self.start_earcon.clone() } else { None };
+                self.dialog.set_start_earcon(url);
+                self.fx.api.publish_switch(id, on);
                 return;
             }
             _ => {}

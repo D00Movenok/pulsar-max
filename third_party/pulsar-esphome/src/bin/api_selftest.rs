@@ -321,6 +321,7 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
         zigbee_modes: strings(&["Coordinator", "Router"]),
         bluetooth: false, // selftest живёт и на хосте, где BT-адаптера нет
         has_clock: true,
+        clock_core_only: false,
         has_lux: true,
         has_hw_mic_mute: true,
         has_buttons: true,

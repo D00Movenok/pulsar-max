@@ -87,9 +87,10 @@ and restore it as above.
   (`[workspace.dependencies]`); `pulsar-esphome`, `pulsar-lan` and `pulsar-sendspin` are copies of
   the same tag under `third_party/`, overridden by `[patch]`. External deps are pinned exactly to
   the versions of `satellite/Cargo.toml` of that tag; when bumping the tag, re-sync the pins and
-  rebase the three copies. The copies carry Android build fixes and two additions to
-  `pulsar-esphome` (the «Clock face» select without `has_clock`, `SensorId::WifiSignal`; diffs listed
-  in `third_party/README.md`); keep their diffs minimal and drop them once upstream has the changes.
+  rebase the three copies. The copies carry Android build fixes and three additions to
+  `pulsar-esphome` (the «Clock face» select without `has_clock`, the `clock_core_only` patch flag,
+  `SensorId::WifiSignal`; diffs listed in `third_party/README.md`); keep their diffs minimal and
+  drop them once upstream has the changes.
   `pulsar-esphome` and `pulsar-sendspin` are workspace members so their host tests run (Sendspin as
   a stub, without sendspin-cpp); `make test` and the host part of `make clippy` cover
   `pulsar-esphome` only on Linux and in CI (it uses socket and libc calls absent on macOS).
@@ -106,8 +107,8 @@ and restore it as above.
   `publish_sensor(SensorId::WifiSignal, ..)`.
 - **Light sensor.** The station's iio `ltr308als01` is read through `max_core::lux`; `main.rs`
   polls it every 2 s in a local task and publishes to HA (`SensorId::Illuminance`) by pulsar's
-  rule: the first reading, a change of more than max(1 lx, 10 %), or once a minute. The
-  controller keeps the value for auto-brightness (projects 3–4).
+  rule: the first reading, a change of more than max(1 lx, 10 %), or once a minute. Brightness
+  of the screen's frames stays with io.sdk's backlight, driven from its own sensor.
 - **Execution model** follows pulsar's `docs/architecture.md`, "Модель исполнения": one tokio
   `current_thread` runtime with a `LocalSet`, services are actors spawned through
   `pulsar_core::actors` returning non-blocking `Clone` handles plus event receivers; blocking or
@@ -163,7 +164,11 @@ and restore it as above.
   and animations through a `mmap` of `fb4` (`max-core/src/screen.rs`); io.sdk rewrites the clock
   every second, so the daemon holds the fb lock with back-to-back pans while a rewrite is due and
   puts its frame back before io.sdk's pan runs (docs/architecture.md, "Экран"). Never read() or
-  write() `fb4`: the driver pushes the current memory on both.
+  write() `fb4`: the driver pushes the current memory on both. When music is off, the same
+  thread holds the rest picture — the time in io.sdk's own clock fonts (`max-core/src/clock.rs`):
+  fonts load at start, the thread reads the wall-clock time itself, and the controller only
+  sends the settings (`Rest`). The API copy announces the clock with `has_clock: true` and the
+  patch flag `clock_core_only: true`.
 - **Identity.** ESPHome name `yandex-max-` + last 6 hex digits of the `wlan0` MAC (same scheme
   as pulsar); the platform is checked via `ro.yndx.quasar.platform`, since the devicetree has no
   `yandex,*` compatible.

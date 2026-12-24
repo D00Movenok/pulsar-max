@@ -44,6 +44,7 @@ fn selftest(compilation_time: &str) -> (DeviceIdentity, ApiConfig) {
         bluetooth: false, // golden-дампе соответствия C++ selftest: BT-сущностей в нём нет
         led_layout: Default::default(),
         has_clock: true,
+        clock_core_only: false,
         has_lux: true,
         has_hw_mic_mute: true,
         has_buttons: true,
@@ -1533,6 +1534,79 @@ async fn clock_face_select_needs_the_clock_or_its_own_options() {
             })
             .await;
     }
+}
+
+#[tokio::test]
+async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
+    let dropped = [
+        key::SW_CLOCK,
+        key::NUMBER_CLOCK_BRI,
+        key::SELECT_CLOCK_MUSIC,
+        key::SW_CLOCK_SPOKEN_NUMBERS,
+        key::NUMBER_CLOCK_SCROLL,
+        key::TEXT_CLOCK,
+        key::ACTION_CLOCK_TEXT,
+        key::ACTION_CLOCK_FACE,
+    ];
+    let kept = [
+        key::SW_CLOCK_COLON_BLINK,
+        key::SELECT_CLOCK_FACE,
+        key::SELECT_CLOCK_FORMAT,
+    ];
+    local()
+        .run_until(async {
+            let (id, mut cfg) = selftest("now");
+            cfg.has_clock = true;
+            cfg.clock_core_only = true;
+            let (h, mut rx, port) = start_with(id, cfg);
+            let mut p = Peer::connect(port).await;
+            p.hello("HA").await;
+            event(&mut rx).await;
+            p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
+            let mut keys = Vec::new();
+            loop {
+                let (t, m) = p.recv().await.unwrap();
+                if t == msg::LIST_DONE {
+                    break;
+                }
+                keys.push(field(&m, 2).unwrap().u32());
+            }
+            for k in dropped {
+                assert!(!keys.contains(&k), "unexpected entity key {k}");
+            }
+            for k in kept {
+                assert!(keys.contains(&k), "missing entity key {k}");
+            }
+            publish_selftest_states(&h);
+            p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            let states = p.sync().await;
+            for (_, m) in &states {
+                let k = state_key(m);
+                assert!(
+                    !dropped.contains(&k.unwrap_or(0)),
+                    "state for a dropped key {k:?}"
+                );
+            }
+            for k in kept {
+                assert!(
+                    states.iter().any(|(_, m)| state_key(m) == Some(k)),
+                    "missing kept state key {k}"
+                );
+            }
+            h.publish_switch(SwitchId::Clock, true);
+            h.publish_number(NumberId::ClockBrightness, 50.0);
+            h.publish_select(SelectId::ClockMusic, "Off");
+            h.publish_switch(SwitchId::ClockSpokenNumbers, true);
+            h.publish_number(NumberId::ClockScroll, 400.0);
+            h.publish_text(TextId::ClockText, "Hi");
+            assert!(p.sync().await.is_empty());
+            // A kept clock entity still gets its state.
+            h.publish_switch(SwitchId::ClockColonBlink, false);
+            let got = p.sync().await;
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(state_key(&got[0].1), Some(key::SW_CLOCK_COLON_BLINK));
+        })
+        .await;
 }
 
 #[tokio::test]

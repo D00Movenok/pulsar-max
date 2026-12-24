@@ -28,12 +28,24 @@ pulsar поддерживает Buildroot-станции (Миди, Лайт 2, 
 - **Кольцо и экран.** Кольцо показывает состояния голоса анимациями стока. Во время музыки на
   экране — эквалайзер стока. Стиль выбирается в HA («Music visualization»): по умолчанию
   случайный, новый на каждом старте воспроизведения, как у стока. Смена трека в Music Assistant
-  стиль не меняет.
+  стиль не меняет. Часы в покое выбирает select «Clock face» в HA: Stock (по умолчанию) — экран
+  остаётся у `io.sdk`, Off — тёмный экран, Large/Middle/Small — время шрифтами стока; «Clock
+  colon blink» включает и выключает мигание двоеточия, «Clock format» переставляет 24ч/12ч. При
+  любом выборе, кроме Stock, демон держит экран и в покое — это около 2 % одного ядра (поток
+  экрана 1,7 % в `Middle`, замер 25 декабря 2026). При `Off` демон ищет часы стока около двух
+  секунд после выбора, затем поток экрана спит. «Clock spoken numbers», «Clock text speed»,
+  «Clock text» и действия `clock_show_text` / `clock_show_face` появятся на этапах B и D и до
+  того не объявляются; «Clock display» (его роль играет Off в «Clock face»), «Clock brightness»,
+  «Clock auto brightness» и «Clock music» не объявляются вовсе — яркость кадров ведёт `io.sdk`
+  подсветкой по своему датчику.
 - **Датчик освещённости.** Sensor «Illuminance» в HA, лк.
 - **Музыка.** Станция — медиаплеер HA и Sendspin-плеер для Music Assistant, см.
   [«Music Assistant»](#music-assistant).
-- **Настройки.** «Music visualization», «Voice indication», «Microphone gain», «Follow-up
-  duration» и «Command start offset» хранятся на станции и переживают перезапуск и обновление.
+- **Настройки.** «Music visualization», «Voice indication», «Wake sound», «Microphone gain»,
+  «Follow-up duration», «Command start offset», «Clock face», «Clock colon blink», «Clock format» и
+  пояс из HA (ключи `clock_face`, `colon_blink`, `clock_format`, `tz` в `settings.conf`)
+  хранятся на станции и переживают перезапуск и обновление. Выключенный «Wake sound» убирает
+  звук начала прослушивания; сигналы отмены и ошибки остаются.
 - **Установка.** Установщик ставит демон с автозапуском и откатом на прошлую версию.
 
 План — [docs/architecture.md](docs/architecture.md#этапы).

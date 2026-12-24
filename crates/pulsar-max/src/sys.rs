@@ -195,3 +195,20 @@ pub fn realtime_lowest() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Local wall-clock time: hour, minute, millisecond (the process's TZ, set from HA).
+pub fn local_time() -> (u8, u8, u16) {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = libc::time_t::try_from(since_epoch.as_secs()).unwrap_or(0);
+    // SAFETY: `tm` is plain integers and a nullable pointer; zeroes are a valid value.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r reads the time_t and writes only into our zeroed tm.
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    (
+        u8::try_from(tm.tm_hour).unwrap_or(0),
+        u8::try_from(tm.tm_min).unwrap_or(0),
+        u16::try_from(since_epoch.subsec_millis()).unwrap_or(0),
+    )
+}
