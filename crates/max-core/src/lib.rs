@@ -20,6 +20,7 @@ pub mod mic;
 pub mod music_out;
 pub mod package;
 pub mod pcm;
+pub mod pixelfont;
 pub mod player_proto;
 pub mod preroll;
 pub mod ring;

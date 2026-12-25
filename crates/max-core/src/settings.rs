@@ -3,6 +3,7 @@
 
 use crate::clock::{Clock, Face, Format};
 use crate::dialog::FOLLOWUP_DURATION_MAX_S;
+use crate::pixelfont::{TextSize, scroll_ms};
 use crate::screen::Viz;
 
 /// At 1-2 m `vqe_0` speech sits near -62 dBFS (docs/max.md, "Звук"); with 24 dB faster-whisper
@@ -83,6 +84,13 @@ impl Settings {
                 "clock_face" => s.clock.face = Face::parse(value).unwrap_or(s.clock.face),
                 "colon_blink" => s.clock.colon_blink = flag(value).unwrap_or(s.clock.colon_blink),
                 "clock_format" => s.clock.format = Format::parse(value).unwrap_or(s.clock.format),
+                "clock_text_speed" => {
+                    s.clock.text_speed_ms =
+                        num().and_then(scroll_ms).unwrap_or(s.clock.text_speed_ms);
+                }
+                "clock_text_size" => {
+                    s.clock.text_size = TextSize::parse(value).unwrap_or(s.clock.text_size);
+                }
                 "tz" => s.tz = value.to_string(),
                 _ => {}
             }
@@ -94,7 +102,7 @@ impl Settings {
         format!(
             "music_viz={}\nvoice_indication={}\nwake_sound={}\nmic_gain_db={}\n\
              followup_duration_s={}\ncommand_start_offset_ms={}\nclock_face={}\n\
-             colon_blink={}\nclock_format={}\ntz={}\n",
+             colon_blink={}\nclock_format={}\ntz={}\nclock_text_speed={}\nclock_text_size={}\n",
             self.viz.label(),
             u8::from(self.voice_indication),
             u8::from(self.wake_sound),
@@ -105,6 +113,8 @@ impl Settings {
             u8::from(self.clock.colon_blink),
             self.clock.format.label(),
             self.tz,
+            self.clock.text_speed_ms,
+            self.clock.text_size.label(),
         )
     }
 }
@@ -367,6 +377,40 @@ mod tests {
         assert!(
             text.contains("clock_face=Small\ncolon_blink=1\nclock_format=24h\ntz=\n"),
             "{text}"
+        );
+        assert_eq!(
+            Settings::parse("clock_text_speed=150\n")
+                .clock
+                .text_speed_ms,
+            150
+        );
+        assert_eq!(
+            Settings::parse("clock_text_speed=5\n").clock.text_speed_ms,
+            100
+        );
+        assert_eq!(
+            Settings::parse("clock_text_speed=abc\n")
+                .clock
+                .text_speed_ms,
+            400
+        );
+        assert!(
+            Settings::parse("clock_text_speed=150\n")
+                .serialize()
+                .contains("clock_text_speed=150\n"),
+        );
+        assert_eq!(
+            Settings::parse("clock_text_size=Large\n").clock.text_size,
+            TextSize::Large
+        );
+        assert_eq!(
+            Settings::parse("clock_text_size=Huge\n").clock.text_size,
+            TextSize::Middle
+        );
+        assert!(
+            Settings::parse("clock_text_size=Large\n")
+                .serialize()
+                .contains("clock_text_size=Large\n"),
         );
     }
 

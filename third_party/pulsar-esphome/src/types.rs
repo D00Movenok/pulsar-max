@@ -64,13 +64,14 @@ pub struct ApiConfig {
     /// (нет подтверждённого тракта A2DP или безопасного возврата штатного проигрывателя).
     pub bluetooth: bool,
     /// false: нет сущностей Clock display / Clock brightness / Clock auto brightness / Clock spoken
-    /// numbers / Clock text speed / Clock text / Clock music / Clock format, нет действий
-    /// clock_show_text / clock_show_face, их состояния не отправляются. Select «Clock face»
-    /// объявляется и без часов (при непустом `clock_faces`).
+    /// numbers / Clock text speed / Clock text / Clock music / Clock format / Clock text size, нет
+    /// действий clock_show_text / clock_show_face, их состояния не отправляются. Select «Clock
+    /// face» объявляется и без часов (при непустом `clock_faces`).
     pub has_clock: bool,
-    /// pulsar-max patch: with has_clock, the Clock display switch, Clock brightness number and
-    /// Clock music select stay unlisted, and so do the Clock spoken numbers switch, Clock text
-    /// speed number, Clock text and the clock_show_text action until its stage.
+    /// pulsar-max patch: with has_clock, the Clock display switch, Clock brightness number,
+    /// Clock music select and Clock spoken numbers switch stay unlisted; the Clock text speed
+    /// number, Clock text, the Clock text size select and the clock_show_text action are listed
+    /// and served regardless of this flag.
     pub clock_core_only: bool,
     /// false: no Illuminance sensor or lux states.
     pub has_lux: bool,
@@ -386,6 +387,8 @@ pub enum SelectId {
     ClockFormat = 6,
     Language = 7,
     ThinkingSound = 8,
+    /// pulsar-max patch: not upstream — the size of the own text on the LED matrix.
+    ClockTextSize = 9,
 }
 
 #[repr(u32)]

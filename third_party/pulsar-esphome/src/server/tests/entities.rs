@@ -288,6 +288,16 @@ async fn commands_are_validated_like_cxx() {
             c.send(msg::SELECT_CMD, select(key::SELECT_CLOCK_FORMAT, "13h"))
                 .await;
             c.send(
+                msg::SELECT_CMD,
+                select(key::SELECT_CLOCK_TEXT_SIZE, "Large"),
+            )
+            .await;
+            c.send(
+                msg::SELECT_CMD,
+                select(key::SELECT_CLOCK_TEXT_SIZE, "Small"),
+            )
+            .await;
+            c.send(
                 msg::SWITCH_CMD,
                 kv(key::SW_NEAREST_ANSWERS, |w| w.boolean(2, true, true)),
             )
@@ -321,6 +331,7 @@ async fn commands_are_validated_like_cxx() {
                     ApiEvent::Select(SelectId::ZigbeeMode, "Router".into()),
                     ApiEvent::Select(SelectId::ClockMusic, "Levels".into()),
                     ApiEvent::Select(SelectId::ClockFormat, "12h".into()),
+                    ApiEvent::Select(SelectId::ClockTextSize, "Large".into()),
                     ApiEvent::Switch(SwitchId::NearestAnswers, true),
                     ApiEvent::Switch(SwitchId::VoiceIndication, false),
                     ApiEvent::Switch(SwitchId::ClockAutoBrightness, true),
@@ -1361,6 +1372,7 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
                 key::SELECT_CLOCK_FACE,
                 key::SELECT_CLOCK_MUSIC,
                 key::SELECT_CLOCK_FORMAT,
+                key::SELECT_CLOCK_TEXT_SIZE,
                 key::ACTION_CLOCK_TEXT,
                 key::ACTION_CLOCK_FACE,
                 key::BS_HW_MIC_MUTE,
@@ -1431,6 +1443,7 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             h.publish_select(SelectId::ClockFace, "None");
             h.publish_select(SelectId::ClockMusic, "Off");
             h.publish_select(SelectId::ClockFormat, "24h");
+            h.publish_select(SelectId::ClockTextSize, "Large");
             h.publish_select(SelectId::CaseColor, "None");
             h.publish_binary_sensor(BinarySensorId::HwMicMute, false);
             h.publish_sensor(SensorId::Illuminance, 12.5);
@@ -1494,6 +1507,7 @@ async fn clock_face_select_needs_the_clock_or_its_own_options() {
                     key::SW_CLOCK_SPOKEN_NUMBERS,
                     key::SELECT_CLOCK_MUSIC,
                     key::SELECT_CLOCK_FORMAT,
+                    key::SELECT_CLOCK_TEXT_SIZE,
                     key::NUMBER_CLOCK_BRI,
                     key::NUMBER_CLOCK_SCROLL,
                     key::TEXT_CLOCK,
@@ -1538,19 +1552,30 @@ async fn clock_face_select_needs_the_clock_or_its_own_options() {
 
 #[tokio::test]
 async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
+    // pulsar-max patch: core_only still hides the four core clock controls; the text trio is
+    // listed whenever has_clock.
     let dropped = [
         key::SW_CLOCK,
         key::NUMBER_CLOCK_BRI,
         key::SELECT_CLOCK_MUSIC,
         key::SW_CLOCK_SPOKEN_NUMBERS,
+    ];
+    let listed = [
+        key::SW_CLOCK_COLON_BLINK,
+        key::SELECT_CLOCK_FACE,
+        key::SELECT_CLOCK_FORMAT,
+        key::SELECT_CLOCK_TEXT_SIZE,
         key::NUMBER_CLOCK_SCROLL,
         key::TEXT_CLOCK,
         key::ACTION_CLOCK_TEXT,
     ];
-    let kept = [
+    let with_state = [
         key::SW_CLOCK_COLON_BLINK,
         key::SELECT_CLOCK_FACE,
         key::SELECT_CLOCK_FORMAT,
+        key::SELECT_CLOCK_TEXT_SIZE,
+        key::NUMBER_CLOCK_SCROLL,
+        key::TEXT_CLOCK,
     ];
     local()
         .run_until(async {
@@ -1577,7 +1602,7 @@ async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
                 keys.contains(&key::ACTION_CLOCK_FACE),
                 "the clock_show_face action is listed"
             );
-            for k in kept {
+            for k in listed {
                 assert!(keys.contains(&k), "missing entity key {k}");
             }
             publish_selftest_states(&h);
@@ -1590,19 +1615,36 @@ async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
                     "state for a dropped key {k:?}"
                 );
             }
-            for k in kept {
+            for k in with_state {
                 assert!(
                     states.iter().any(|(_, m)| state_key(m) == Some(k)),
                     "missing kept state key {k}"
                 );
             }
+            // The four hidden entities still reject device publishes.
             h.publish_switch(SwitchId::Clock, true);
             h.publish_number(NumberId::ClockBrightness, 50.0);
             h.publish_select(SelectId::ClockMusic, "Off");
             h.publish_switch(SwitchId::ClockSpokenNumbers, true);
+            assert!(p.sync().await.is_empty());
+            // The listed text trio gets its states through.
             h.publish_number(NumberId::ClockScroll, 400.0);
             h.publish_text(TextId::ClockText, "Hi");
-            assert!(p.sync().await.is_empty());
+            h.publish_select(SelectId::ClockTextSize, "Large");
+            let got = p.sync().await;
+            assert_eq!(got.len(), 3, "{got:?}");
+            assert_eq!(state_key(&got[0].1), Some(key::NUMBER_CLOCK_SCROLL));
+            assert_eq!(state_key(&got[1].1), Some(key::TEXT_CLOCK));
+            assert_eq!(state_key(&got[2].1), Some(key::SELECT_CLOCK_TEXT_SIZE));
+            // The size select is under clock_core_only: a subscriber gets its replay too.
+            p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            let replayed = p.sync().await;
+            let s = replayed
+                .iter()
+                .find(|(_, m)| state_key(m) == Some(key::SELECT_CLOCK_TEXT_SIZE))
+                .unwrap();
+            assert_eq!(field(&s.1, 2).unwrap().str(), "Large");
+            assert!(!field(&s.1, 3).is_some_and(|f| f.boolean()));
             // A kept clock entity still gets its state.
             h.publish_switch(SwitchId::ClockColonBlink, false);
             let got = p.sync().await;

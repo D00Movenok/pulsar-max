@@ -81,6 +81,7 @@ pulsar_core::messages! {
     select_zigbee_role { Ru => "Роль Zigbee", En => "Zigbee role" }
     select_clock_music { Ru => "Отображение музыки на часах", En => "clock music" }
     select_clock_format { Ru => "Формат часов", En => "clock format" }
+    select_clock_text_size { Ru => "Размер текста часов", En => "clock text size" }
     select_language { Ru => "Язык", En => "language" }
     select_music_viz { Ru => "Визуализация музыки", En => "music visualization" }
     select_thinking_sound { Ru => "Звук ожидания", En => "thinking sound" }

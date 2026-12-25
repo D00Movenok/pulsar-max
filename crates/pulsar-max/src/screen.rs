@@ -9,6 +9,7 @@ use max_core::clock::{Clock, Face, Fonts, blank, colon_on, picture_step_ms, rest
 use max_core::clockfont::{Font, Size};
 use max_core::dialog::Ui;
 use max_core::gifanim::{Animation, Reel, SMILE_ROUNDS};
+use max_core::pixelfont::{Text, TextSize, temporary_text_ms};
 use max_core::screen::{FRAME_BYTES, Film, Frame, ScreenOwner, Source, Voice};
 use max_core::spectrogram::{Analyzer, Spectrogram, Spectrum, Style};
 use max_core::spectrum_sync::{MusicChunk, MusicSource, TapFormat};
@@ -153,11 +154,27 @@ fn load_fonts() -> Fonts {
     }
 }
 
-/// `clock_show_face`: any select option on screen for a while, above the configured face.
+/// `clock_show_face` and `clock_show_text`: a face or the owner's text on screen for a while,
+/// above the rest content.
+enum Shown {
+    Face(Face),
+    Text { raw: String, laid: Box<Text> },
+}
+
 struct Overlay {
-    face: Face,
+    shown: Shown,
     since_ms: i64,
     until_ms: i64,
+    /// What the action asked for; a text layer's one pass is recounted when the speed or the
+    /// size changes.
+    seconds: i32,
+}
+
+/// The own text above the time, under the temporary layer.
+struct OwnText {
+    raw: String,
+    laid: Text,
+    since_ms: i64,
 }
 
 #[derive(Debug)]
@@ -171,6 +188,13 @@ enum Cmd {
     Rest(Rest),
     ShowFace {
         face: Option<Face>,
+        seconds: i32,
+    },
+    Text(Option<String>),
+    TextSpeed(u16),
+    TextSize(TextSize),
+    ShowText {
+        text: Option<String>,
         seconds: i32,
     },
     Ui(Ui),
@@ -304,6 +328,22 @@ impl ScreenHandle {
         self.send(Cmd::ShowFace { face, seconds });
     }
 
+    pub fn set_text(&self, text: Option<String>) {
+        self.send(Cmd::Text(text));
+    }
+
+    pub fn set_text_speed(&self, ms: u16) {
+        self.send(Cmd::TextSpeed(ms));
+    }
+
+    pub fn set_text_size(&self, size: TextSize) {
+        self.send(Cmd::TextSize(size));
+    }
+
+    pub fn show_text(&self, text: Option<String>, seconds: i32) {
+        self.send(Cmd::ShowText { text, seconds });
+    }
+
     pub fn show_ui(&self, ui: Ui) {
         self.send(Cmd::Ui(ui));
     }
@@ -422,8 +462,14 @@ struct Screen<'a> {
     overflow_logged: bool,
     fonts: Fonts,
     rest: Rest,
-    /// Any select option shown above the chosen face for a while.
+    /// Any select option or the owner's text on screen for a while, above the rest content.
     overlay: Option<Overlay>,
+    /// The own text above the time, under the temporary layer.
+    text: Option<OwnText>,
+    /// The scroll step of the own text and the temporary layer's text.
+    text_speed_ms: u16,
+    /// The size of the own text and the temporary layer's text.
+    text_size: TextSize,
     /// The stock smile reels: the outer `None` — not loaded yet, the inner — load failed.
     faces: [Option<Option<Reel>>; 3],
     /// When the current face was chosen; a stock face takes its frame from this clock, so a
@@ -528,9 +574,46 @@ impl Screen<'_> {
             Cmd::ShowFace { face, seconds } => {
                 let now = now_ms(monotonic_ns());
                 self.overlay = face.map(|face| Overlay {
-                    face,
+                    shown: Shown::Face(face),
                     since_ms: now,
                     until_ms: now + temporary_ms(seconds),
+                    seconds,
+                });
+                self.picture_changed();
+            }
+            Cmd::Text(text) => {
+                let now = now_ms(monotonic_ns());
+                let laid = text.as_ref().and_then(|raw| self.lay(raw));
+                self.text = laid.map(|laid| OwnText {
+                    raw: text.unwrap_or_default(),
+                    laid,
+                    since_ms: now,
+                });
+                self.picture_changed();
+            }
+            Cmd::TextSpeed(ms) => {
+                self.text_speed_ms = ms;
+                self.lay_anew();
+            }
+            Cmd::TextSize(size) => {
+                self.text_size = size;
+                self.lay_anew();
+            }
+            Cmd::ShowText { text, seconds } => {
+                let now = now_ms(monotonic_ns());
+                let laid = text.as_ref().and_then(|raw| self.lay(raw));
+                // The deadline is irrelevant when there is nothing to show.
+                let until_ms = laid
+                    .as_ref()
+                    .map_or(now, |laid| now + temporary_text_ms(laid, seconds));
+                self.overlay = laid.map(|laid| Overlay {
+                    shown: Shown::Text {
+                        raw: text.unwrap_or_default(),
+                        laid: Box::new(laid),
+                    },
+                    since_ms: now,
+                    until_ms,
+                    seconds,
                 });
                 self.picture_changed();
             }
@@ -581,12 +664,82 @@ impl Screen<'_> {
         .as_ref()
     }
 
-    /// The rest picture right now and when it changes next.
+    /// The clock raster of the selected size: the digits and colon come from it, the letters are
+    /// thin cells of the digits' height.
+    fn digits(&self) -> Option<&Font> {
+        match self.text_size {
+            TextSize::Middle => self.fonts.middle.as_ref(),
+            TextSize::Large => self.fonts.large.as_ref(),
+        }
+    }
+
+    /// Lay the text with the current speed and size.
+    fn lay(&self, raw: &str) -> Option<Text> {
+        Text::layout(raw, self.text_speed_ms, self.text_size, self.digits())
+    }
+
+    /// Lay both texts anew by their raw strings after a speed or size change, keeping when each
+    /// began — except the own text's pass, which starts over when the text becomes a marquee;
+    /// a text layer's one pass is recounted at the new layout. An expired layer is left as it
+    /// is: re-laying it would recount its deadline into the future and bring it back.
+    fn lay_anew(&mut self) {
+        if let Some(mut text) = self.text.take() {
+            if let Some(laid) = self.lay(&text.raw) {
+                // A text that begins to move has no phase to keep: start its pass now, or a text
+                // set long ago opens anywhere in the period — in the blank gap too.
+                if laid.moves() && !text.laid.moves() {
+                    text.since_ms = now_ms(monotonic_ns());
+                }
+                text.laid = laid;
+            }
+            self.text = Some(text);
+        }
+        if let Some(mut o) = self.overlay.take() {
+            // Re-lay only a layer still showing: the overlay is never cleared by time, and a
+            // recounted deadline on an ended layer would bring the text back.
+            if now_ms(monotonic_ns()) < o.until_ms
+                && let Shown::Text { raw, laid } = &mut o.shown
+                && let Some(new) = self.lay(raw)
+            {
+                **laid = new;
+                // One pass is recounted at the new layout, from when the layer began.
+                o.until_ms = o.since_ms + temporary_text_ms(laid, o.seconds);
+            }
+            self.overlay = Some(o);
+        }
+    }
+
+    /// Whether the temporary layer shows a face right now: it covers the own text.
+    fn face_layer_active(&self, now: i64) -> bool {
+        matches!(
+            &self.overlay,
+            Some(o) if now < o.until_ms && matches!(o.shown, Shown::Face(_))
+        )
+    }
+
+    /// The rest picture right now and when it changes next: the temporary layer, then the own
+    /// text, then the select's face.
     fn rest_now(&mut self, now: i64) -> (Option<Frame>, Option<Duration>) {
+        if let Some(o) = &self.overlay
+            && now < o.until_ms
+            && let Shown::Text { laid, .. } = &o.shown
+        {
+            let (frame, until) = laid.at((now - o.since_ms).max(0) as u64);
+            let until = until.min(u64::try_from(o.until_ms - now).unwrap_or(u64::MAX));
+            return (Some(frame), Some(Duration::from_millis(until)));
+        }
+        // A face in the temporary layer covers the own text.
+        if let Some(text) = self.text.as_ref().filter(|_| !self.face_layer_active(now)) {
+            let (frame, until) = text.laid.at((now - text.since_ms).max(0) as u64);
+            return (Some(frame), Some(Duration::from_millis(until)));
+        }
         let (clock, since_ms, over_ms) = match &self.overlay {
             Some(o) if now < o.until_ms => (
                 Clock {
-                    face: o.face,
+                    face: match &o.shown {
+                        Shown::Face(face) => *face,
+                        Shown::Text { .. } => self.rest.face,
+                    },
                     ..self.rest
                 },
                 o.since_ms,
@@ -719,7 +872,10 @@ impl Screen<'_> {
             self.owner.set_idle(next);
         }
         self.push_frame(now, &f);
-        until
+        // A still picture is fed again after a poll at most: the owner guards only a picture
+        // fed within its fresh limit, and without the feed io.sdk's clock takes a temporary
+        // face or text for its whole time.
+        until.map(|d| d.min(POLL))
     }
 
     fn watching(&self, ms: i64) -> bool {
@@ -737,15 +893,22 @@ impl Screen<'_> {
         }
     }
 
-    /// A voice film or a stock smile is running: the picture moves. A shown face counts while it
-    /// is on screen, the chosen one the rest of the time.
+    /// A voice film, a stock smile or the owner's text is running: the picture moves. A shown
+    /// face counts while it is on screen, the chosen one the rest of the time.
     fn moving(&self, now_ms: i64) -> bool {
-        let face = self
-            .overlay
-            .as_ref()
-            .filter(|o| now_ms < o.until_ms)
-            .map_or(self.rest.face, |o| o.face);
-        self.voice.film().is_some() || face.stock_index().is_some()
+        if self.voice.film().is_some() {
+            return true;
+        }
+        if let Some(o) = self.overlay.as_ref().filter(|o| now_ms < o.until_ms) {
+            match &o.shown {
+                Shown::Face(face) => return face.stock_index().is_some(),
+                Shown::Text { laid, .. } => return laid.moves(),
+            }
+        }
+        if let Some(text) = &self.text {
+            return text.laid.moves();
+        }
+        self.rest.face.stock_index().is_some()
     }
 
     fn hold_lock(&self, until_ns: i64) {
@@ -880,6 +1043,9 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
         fonts,
         rest: Rest::default(),
         overlay: None,
+        text: None,
+        text_speed_ms: Rest::default().text_speed_ms,
+        text_size: Rest::default().text_size,
         faces: [None, None, None],
         rest_since_ms: 0,
         // `vec![None; Film::COUNT]` needs `Clone`, which `Loaded` is not.

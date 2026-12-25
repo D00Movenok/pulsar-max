@@ -11,6 +11,7 @@ use max_core::input::{InputAction, Keypad, Press, knob_turn};
 use max_core::lux::should_publish;
 use max_core::media::{self, HaVolumeEcho, MediaAction, MediaCmd, MediaRequest, Shown, VolumeSync};
 use max_core::mic::Mics;
+use max_core::pixelfont::{TextSize, scroll_ms};
 use max_core::player_proto::{PlayState, PlayerEvent};
 use max_core::preroll::{self, Preroll};
 use max_core::screen::{ScreenChoice, ScreenCmd, Viz, playback_started, screen_source};
@@ -18,7 +19,7 @@ use max_core::settings::{self, Settings};
 use pulsar_core::Timers;
 use pulsar_esphome::{
     ActionId, AnnounceRequest, ApiEvent, ApiHandle, BinarySensorId, EventId, MediaCommand,
-    MediaCommandRequest, MediaState, NumberId, SelectId, SensorId, SwitchId, TimerEvent,
+    MediaCommandRequest, MediaState, NumberId, SelectId, SensorId, SwitchId, TextId, TimerEvent,
     UpdateState, VaEvent,
 };
 use pulsar_lan::mdns::MdnsHandle;
@@ -71,6 +72,8 @@ pub struct Controller {
     lux_published: Option<(f32, i64)>,
     /// The original start-earcon URL: the «Wake sound» switch needs it back when re-enabled.
     start_earcon: Option<String>,
+    /// The current «Clock text»: not persisted, republished when HA reconnects.
+    clock_text: String,
 }
 
 pub struct Fx {
@@ -146,6 +149,7 @@ impl Controller {
             lux: None,
             lux_published: None,
             start_earcon,
+            clock_text: String::new(),
         }
     }
 
@@ -159,6 +163,8 @@ impl Controller {
         if let Some(s) = &self.fx.screen {
             s.rest(self.settings.clock);
             s.set_voice_indication(self.settings.voice_indication);
+            s.set_text_speed(self.settings.clock.text_speed_ms);
+            s.set_text_size(self.settings.clock.text_size);
         }
     }
 
@@ -278,7 +284,10 @@ impl Controller {
         api.publish_select(SelectId::MusicViz, s.viz.label());
         api.publish_select(SelectId::ClockFace, s.clock.face.label());
         api.publish_select(SelectId::ClockFormat, s.clock.format.label());
+        api.publish_select(SelectId::ClockTextSize, s.clock.text_size.label());
         api.publish_switch(SwitchId::ClockColonBlink, s.clock.colon_blink);
+        api.publish_number(NumberId::ClockScroll, f32::from(s.clock.text_speed_ms));
+        api.publish_text(TextId::ClockText, &self.clock_text);
         if let Some(lux) = self.lux {
             api.publish_sensor(SensorId::Illuminance, round_lux(lux));
         }
@@ -415,11 +424,33 @@ impl Controller {
                     .api
                     .publish_select(SelectId::ClockFormat, self.settings.clock.format.label());
             }
+            ApiEvent::Select(SelectId::ClockTextSize, v) => {
+                if let Some(size) = TextSize::parse(&v) {
+                    info!("screen: text size {v}");
+                    self.settings.clock.text_size = size;
+                    self.store_settings();
+                    self.apply_clock();
+                } else {
+                    warn!("screen: text size {v:?} is unknown");
+                }
+                self.fx.api.publish_select(
+                    SelectId::ClockTextSize,
+                    self.settings.clock.text_size.label(),
+                );
+            }
             ApiEvent::Switch(SwitchId::ClockColonBlink, on) => {
                 self.settings.clock.colon_blink = on;
                 self.store_settings();
                 self.apply_clock();
                 self.fx.api.publish_switch(SwitchId::ClockColonBlink, on);
+            }
+            ApiEvent::Text(TextId::ClockText, v) => {
+                info!("screen: text {v:?}");
+                self.clock_text = v.clone();
+                if let Some(s) = &self.fx.screen {
+                    s.set_text((!v.is_empty()).then_some(v.clone()));
+                }
+                self.fx.api.publish_text(TextId::ClockText, &v);
             }
             ApiEvent::Action {
                 id: ActionId::ClockShowFace,
@@ -439,6 +470,16 @@ impl Controller {
                     if let Some(s) = &self.fx.screen {
                         s.show_face(face, seconds);
                     }
+                }
+            }
+            ApiEvent::Action {
+                id: ActionId::ClockShowText,
+                value,
+                seconds,
+            } => {
+                info!("screen: text {value:?} for {seconds} s");
+                if let Some(s) = &self.fx.screen {
+                    s.show_text((!value.is_empty()).then_some(value), seconds);
                 }
             }
             ApiEvent::Time { posix_tz, .. } => {
@@ -642,6 +683,14 @@ impl Controller {
                 self.settings.followup_s = s;
                 self.dialog.set_followup_duration(s, &mut self.fx);
                 self.fx.api.publish_number(id, s as f32);
+            }
+            NumberId::ClockScroll => {
+                let Some(ms) = scroll_ms(v) else {
+                    return;
+                };
+                self.settings.clock.text_speed_ms = ms;
+                self.apply_clock();
+                self.fx.api.publish_number(id, f32::from(ms));
             }
             NumberId::AssistGain => {
                 // Behavior arrives in project 5; the state stays factual, not an echo.

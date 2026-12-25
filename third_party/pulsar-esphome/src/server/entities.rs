@@ -2,7 +2,7 @@
 //! subscribers on every publish) and the 60 s diagnostics.
 
 use std::net::Ipv4Addr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use pulsar_core::model::LedLayout;
 use tokio::time::Instant;
@@ -64,6 +64,8 @@ pub(super) mod key {
     pub const SELECT_LANGUAGE: u32 = 45;
     pub const SELECT_THINKING_SOUND: u32 = 46;
     pub const NUMBER_ASSIST_GAIN: u32 = 47;
+    // pulsar-max patch: not upstream — HA remembers an entity by its key, so keys are never reused
+    pub const SELECT_CLOCK_TEXT_SIZE: u32 = 48;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -90,6 +92,10 @@ pub(super) const LED_SPEED_MIN: f32 = 0.25;
 pub(super) const LED_SPEED_MAX: f32 = 4.0;
 /// Wi-Fi signal, uptime and IP refresh.
 pub(super) const DIAG_PERIOD_MS: u64 = 60_000;
+
+/// pulsar-max patch: the options of select «Clock text size» — not an upstream entity.
+pub(super) static CLOCK_TEXT_SIZES: LazyLock<Vec<String>> =
+    LazyLock::new(|| ["Middle", "Large"].map(str::to_owned).to_vec());
 
 /// Clamps to 0..1; NaN passes through, as in the C++ server.
 pub(super) fn clamp01(v: f32) -> f32 {
@@ -165,6 +171,7 @@ pub(super) struct Cache {
     case_color: StrState,
     clock_music: StrState,
     clock_format: StrState,
+    clock_text_size: StrState,
     language: StrState,
     pub(super) light: LightState,
     rssi: FloatState,
@@ -209,6 +216,7 @@ impl Cache {
             case_color: StrState::default(),
             clock_music: StrState::default(),
             clock_format: StrState::default(),
+            clock_text_size: StrState::default(),
             language: StrState::default(),
             light: LightState::default(),
             rssi: FloatState::default(),
@@ -297,8 +305,7 @@ impl Server {
     }
 
     /// pulsar-max patch: with clock_core_only the Clock display switch, Clock brightness number,
-    /// Clock music select, Clock spoken numbers switch, Clock text speed number and Clock text act
-    /// as without has_clock.
+    /// Clock music select and Clock spoken numbers switch act as without has_clock.
     fn switch_listed(&self, id: SwitchId) -> bool {
         match id {
             SwitchId::Clock | SwitchId::ClockSpokenNumbers => {
@@ -548,6 +555,15 @@ impl Server {
                 &self.cfg.clock_formats,
                 cfg,
             ));
+            // pulsar-max patch: the size of the own text — not an upstream entity.
+            out.push(select(
+                "clock_text_size",
+                key::SELECT_CLOCK_TEXT_SIZE,
+                "Clock text size",
+                "mdi:format-size",
+                &CLOCK_TEXT_SIZES,
+                cfg,
+            ));
         }
         if !self.cfg.station_languages.is_empty() {
             out.push(select(
@@ -682,9 +698,7 @@ impl Server {
                 "mdi:bluetooth",
             ));
         }
-        // pulsar-max patch: with clock_core_only the Clock text speed number and Clock text stay
-        // unlisted too.
-        if self.cfg.has_clock && !self.cfg.clock_core_only {
+        if self.cfg.has_clock {
             out.push(number(
                 "clock_text_speed",
                 key::NUMBER_CLOCK_SCROLL,
@@ -752,15 +766,12 @@ impl Server {
             }
             (msg::LIST_SERVICES, w)
         };
-        // pulsar-max patch: the clock_show_text action stays unlisted until its stage.
         if self.cfg.has_clock {
-            if !self.cfg.clock_core_only {
-                out.push(action(
-                    "clock_show_text",
-                    key::ACTION_CLOCK_TEXT,
-                    &[("text", SERVICE_ARG_STRING), ("seconds", SERVICE_ARG_INT)],
-                ));
-            }
+            out.push(action(
+                "clock_show_text",
+                key::ACTION_CLOCK_TEXT,
+                &[("text", SERVICE_ARG_STRING), ("seconds", SERVICE_ARG_INT)],
+            ));
             out.push(action(
                 "clock_show_face",
                 key::ACTION_CLOCK_FACE,
@@ -987,8 +998,7 @@ impl Server {
             true,
             to,
         );
-        // pulsar-max patch: no states for the hidden Clock text speed and Clock text.
-        if has_clock && !core_only {
+        if has_clock {
             self.send_float(msg::NUMBER_STATE, key::NUMBER_CLOCK_SCROLL, scroll, to);
             self.send_cached_str(msg::TEXT_STATE, key::TEXT_CLOCK, |c| &c.clock_text, to);
         }
@@ -1058,6 +1068,12 @@ impl Server {
                 msg::SELECT_STATE,
                 key::SELECT_CLOCK_FORMAT,
                 |c| &c.clock_format,
+                to,
+            );
+            self.send_cached_str(
+                msg::SELECT_STATE,
+                key::SELECT_CLOCK_TEXT_SIZE,
+                |c| &c.clock_text_size,
                 to,
             );
         }
@@ -1201,9 +1217,10 @@ impl Server {
                 }
             }
             Publish::Number(id, v) => {
-                // pulsar-max patch: the Clock text speed number joins the brightness number.
-                if matches!(id, NumberId::ClockBrightness | NumberId::ClockScroll)
-                    && (!has_clock || self.cfg.clock_core_only)
+                // pulsar-max patch: clock_core_only hides the brightness number; the Clock text
+                // speed number needs only has_clock.
+                if (id == NumberId::ClockBrightness && (!has_clock || self.cfg.clock_core_only))
+                    || (id == NumberId::ClockScroll && !has_clock)
                 {
                     return;
                 }
@@ -1235,8 +1252,7 @@ impl Server {
                 }
             }
             Publish::Text(TextId::ClockText, v) => {
-                // pulsar-max patch: the hidden Clock text skips the cache too.
-                if !has_clock || self.cfg.clock_core_only {
+                if !has_clock {
                     return;
                 }
                 if on {
@@ -1251,7 +1267,7 @@ impl Server {
                 if id == SelectId::ClockMusic && (!has_clock || self.cfg.clock_core_only) {
                     return;
                 }
-                if matches!(id, SelectId::ClockFormat) && !has_clock {
+                if matches!(id, SelectId::ClockFormat | SelectId::ClockTextSize) && !has_clock {
                     return;
                 }
                 if id == SelectId::CaseColor && self.cfg.case_colors.len() <= 1 {
@@ -1271,6 +1287,7 @@ impl Server {
                     SelectId::CaseColor => key::SELECT_CASE_COLOR,
                     SelectId::ClockMusic => key::SELECT_CLOCK_MUSIC,
                     SelectId::ClockFormat => key::SELECT_CLOCK_FORMAT,
+                    SelectId::ClockTextSize => key::SELECT_CLOCK_TEXT_SIZE,
                     SelectId::Language => key::SELECT_LANGUAGE,
                 };
                 if on
@@ -1278,7 +1295,10 @@ impl Server {
                         || id == SelectId::ClockFace && self.clock_face_listed()
                         || !matches!(
                             id,
-                            SelectId::ClockFace | SelectId::ClockMusic | SelectId::ClockFormat
+                            SelectId::ClockFace
+                                | SelectId::ClockMusic
+                                | SelectId::ClockFormat
+                                | SelectId::ClockTextSize
                         ))
                 {
                     self.send_str(msg::SELECT_STATE, key, &v, true, None);
@@ -1292,6 +1312,7 @@ impl Server {
                     SelectId::CaseColor => &mut c.case_color,
                     SelectId::ClockMusic => &mut c.clock_music,
                     SelectId::ClockFormat => &mut c.clock_format,
+                    SelectId::ClockTextSize => &mut c.clock_text_size,
                     SelectId::Language => &mut c.language,
                 };
                 *s = StrState { has: true, v };

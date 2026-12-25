@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use log::{debug, info, warn};
 use pulsar_core::i18n::{Language, language};
 
-use super::entities::{CLOCK_TEXT_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key};
+use super::entities::{
+    CLOCK_TEXT_MAX, CLOCK_TEXT_SIZES, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key,
+};
 use super::{Server, Timer, msg};
 use crate::messages as m;
 use crate::proto::{Reader, WireType, zigzag32};
@@ -351,6 +353,11 @@ impl Server {
                 SelectId::ClockFormat,
                 &self.cfg.clock_formats,
                 m::select_clock_format,
+            ),
+            key::SELECT_CLOCK_TEXT_SIZE => (
+                SelectId::ClockTextSize,
+                &CLOCK_TEXT_SIZES,
+                m::select_clock_text_size,
             ),
             key::SELECT_LANGUAGE => (
                 SelectId::Language,

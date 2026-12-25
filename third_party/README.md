@@ -13,11 +13,17 @@
   `has_clock`. Нужно станции со своим экраном вместо часов pulsar-clock
 - `src/types.rs`, `src/server/entities.rs`: флаг `ApiConfig.clock_core_only` (по умолчанию
   `false`): при `true` вместе с `has_clock` Switch «Clock display», Number «Clock brightness»,
-  Select «Clock music», Switch «Clock spoken numbers», Number «Clock text speed», Text «Clock text»
-  и действие clock_show_text не объявляются, их состояния не отправляются и не публикуются;
-  остальные «часовые» сущности (select «Clock face», switch «Clock colon blink», select
-  «Clock format», действие clock_show_face) остаются под `has_clock`. Тот же экран вместо часов,
-  но без их ядра (инициализатор `ApiConfig` в `src/bin/api_selftest.rs` дополнен полем)
+  Select «Clock music» и Switch «Clock spoken numbers» не объявляются, их состояния не
+  отправляются и не публикуются; остальные «часовые» сущности (select «Clock face», switch
+  «Clock colon blink», select «Clock format», select «Clock text size», действие clock_show_face,
+  Number «Clock text speed», Text «Clock text» и действие clock_show_text) остаются под
+  `has_clock`. Тот же экран вместо часов, но без их ядра (инициализатор `ApiConfig` в
+  `src/bin/api_selftest.rs` дополнен полем)
+- `src/types.rs`, `src/messages.rs`, `src/server/entities.rs`, `src/server/commands.rs`:
+  select «Clock text size» — сущности нет в upstream: ключ `SELECT_CLOCK_TEXT_SIZE: u32 = 48`
+  (не переиспользуется), варианты `Middle`/`Large` в статике `CLOCK_TEXT_SIZES` (без поля в
+  `ApiConfig`), объявление и состояние под `has_clock`, команда валидирует варианты. Размер
+  своего текста на экране
 - `src/types.rs`, `src/server/entities.rs`: `SensorId::WifiSignal` и `Publish::Sensor(WifiSignal)`:
   устройство публикует уровень сигнала через `publish_sensor`, а диагностика меняет значение только
   при успешном чтении `/proc/net/wireless` (`wireless_rssi`). На Android в этом файле нет `wlan0`,

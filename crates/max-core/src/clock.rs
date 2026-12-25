@@ -2,6 +2,7 @@
 //! idle picture, or nothing), the format and the blinking colon.
 
 use crate::clockfont::{Font, Size, render_time};
+use crate::pixelfont::TextSize;
 use crate::screen::{FRAME_BYTES, Frame};
 
 /// What HA puts on the screen when music is off.
@@ -114,6 +115,10 @@ pub struct Clock {
     pub face: Face,
     pub colon_blink: bool,
     pub format: Format,
+    /// The step of the text marquee, milliseconds.
+    pub text_speed_ms: u16,
+    /// The size of the owner's text on the screen.
+    pub text_size: TextSize,
 }
 
 impl Default for Clock {
@@ -122,6 +127,8 @@ impl Default for Clock {
             face: Face::Stock,
             colon_blink: true,
             format: Format::H24,
+            text_speed_ms: 400,
+            text_size: TextSize::Middle,
         }
     }
 }
