@@ -93,8 +93,8 @@ impl Settings {
     pub fn serialize(&self) -> String {
         format!(
             "music_viz={}\nvoice_indication={}\nwake_sound={}\nmic_gain_db={}\n\
-             followup_duration_s={}\ncommand_start_offset_ms={}\nclock_face={}\ncolon_blink={}\n\
-             clock_format={}\ntz={}\n",
+             followup_duration_s={}\ncommand_start_offset_ms={}\nclock_face={}\n\
+             colon_blink={}\nclock_format={}\ntz={}\n",
             self.viz.label(),
             u8::from(self.voice_indication),
             u8::from(self.wake_sound),

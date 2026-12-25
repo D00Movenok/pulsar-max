@@ -70,7 +70,7 @@ pub struct ApiConfig {
     pub has_clock: bool,
     /// pulsar-max patch: with has_clock, the Clock display switch, Clock brightness number and
     /// Clock music select stay unlisted, and so do the Clock spoken numbers switch, Clock text
-    /// speed number, Clock text and the clock_show_* actions until their stages.
+    /// speed number, Clock text and the clock_show_text action until its stage.
     pub clock_core_only: bool,
     /// false: no Illuminance sensor or lux states.
     pub has_lux: bool,

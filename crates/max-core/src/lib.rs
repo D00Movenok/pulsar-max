@@ -8,6 +8,8 @@ pub mod clock;
 pub mod clockfont;
 pub mod commands;
 pub mod dialog;
+mod gif;
+pub mod gifanim;
 pub mod identity;
 pub mod inflight;
 pub mod input;

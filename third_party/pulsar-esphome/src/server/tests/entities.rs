@@ -1546,7 +1546,6 @@ async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
         key::NUMBER_CLOCK_SCROLL,
         key::TEXT_CLOCK,
         key::ACTION_CLOCK_TEXT,
-        key::ACTION_CLOCK_FACE,
     ];
     let kept = [
         key::SW_CLOCK_COLON_BLINK,
@@ -1574,6 +1573,10 @@ async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
             for k in dropped {
                 assert!(!keys.contains(&k), "unexpected entity key {k}");
             }
+            assert!(
+                keys.contains(&key::ACTION_CLOCK_FACE),
+                "the clock_show_face action is listed"
+            );
             for k in kept {
                 assert!(keys.contains(&k), "missing entity key {k}");
             }

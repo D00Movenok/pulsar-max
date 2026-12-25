@@ -14,10 +14,10 @@
 - `src/types.rs`, `src/server/entities.rs`: флаг `ApiConfig.clock_core_only` (по умолчанию
   `false`): при `true` вместе с `has_clock` Switch «Clock display», Number «Clock brightness»,
   Select «Clock music», Switch «Clock spoken numbers», Number «Clock text speed», Text «Clock text»
-  и действия clock_show_text / clock_show_face не объявляются, их состояния не отправляются и не
-  публикуются; остальные «часовые» сущности (select «Clock face», switch «Clock colon blink»,
-  select «Clock format») остаются под `has_clock`. Тот же экран вместо часов, но без их ядра
-  (инициализатор `ApiConfig` в `src/bin/api_selftest.rs` дополнен полем)
+  и действие clock_show_text не объявляются, их состояния не отправляются и не публикуются;
+  остальные «часовые» сущности (select «Clock face», switch «Clock colon blink», select
+  «Clock format», действие clock_show_face) остаются под `has_clock`. Тот же экран вместо часов,
+  но без их ядра (инициализатор `ApiConfig` в `src/bin/api_selftest.rs` дополнен полем)
 - `src/types.rs`, `src/server/entities.rs`: `SensorId::WifiSignal` и `Publish::Sensor(WifiSignal)`:
   устройство публикует уровень сигнала через `publish_sensor`, а диагностика меняет значение только
   при успешном чтении `/proc/net/wireless` (`wireless_rssi`). На Android в этом файле нет `wlan0`,

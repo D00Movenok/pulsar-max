@@ -12,6 +12,9 @@ pub enum Face {
     Large,
     Middle,
     Small,
+    Smile,
+    Joy,
+    Surprise,
 }
 
 impl Face {
@@ -22,6 +25,9 @@ impl Face {
             Face::Large => "Large",
             Face::Middle => "Middle",
             Face::Small => "Small",
+            Face::Smile => "Smile",
+            Face::Joy => "Joy",
+            Face::Surprise => "Surprise",
         }
     }
 
@@ -32,6 +38,9 @@ impl Face {
             Face::Large,
             Face::Middle,
             Face::Small,
+            Face::Smile,
+            Face::Joy,
+            Face::Surprise,
         ]
         .into_iter()
     }
@@ -42,10 +51,20 @@ impl Face {
 
     pub fn size(self) -> Option<Size> {
         match self {
-            Face::Stock | Face::Off => None,
+            Face::Stock | Face::Off | Face::Smile | Face::Joy | Face::Surprise => None,
             Face::Large => Some(Size::Large),
             Face::Middle => Some(Size::Middle),
             Face::Small => Some(Size::Small),
+        }
+    }
+
+    /// The stock animation the screen thread plays for this face: `Some(0)` is the smile.
+    pub fn stock_index(self) -> Option<usize> {
+        match self {
+            Face::Smile => Some(0),
+            Face::Joy => Some(1),
+            Face::Surprise => Some(2),
+            _ => None,
         }
     }
 }
@@ -126,12 +145,18 @@ pub fn colon_on(blink: bool, ms_of_second: u16) -> bool {
     !blink || ms_of_second < 500
 }
 
-/// The picture to draw when music is off: `None` leaves io.sdk's own screen.
+/// A frame with every pixel off.
+pub fn blank() -> Frame {
+    [0; FRAME_BYTES]
+}
+
+/// The picture to draw when music is off: `None` leaves io.sdk's own screen. The stock smiles
+/// get a blank because the screen thread draws their frames itself.
 pub fn rest(clock: &Clock, fonts: &Fonts, hour: u8, minute: u8, colon_on: bool) -> Option<Frame> {
     let (hour, minute) = digits(clock.format, hour, minute);
     match clock.face {
         Face::Stock => None,
-        Face::Off => Some([0; FRAME_BYTES]),
+        Face::Off => Some(blank()),
         face => match face.size().and_then(|s| fonts.get(s)) {
             Some(font) => Some(render_time(
                 font,
@@ -140,8 +165,28 @@ pub fn rest(clock: &Clock, fonts: &Fonts, hour: u8, minute: u8, colon_on: bool) 
                 colon_on,
                 clock.format == Format::H24,
             )),
-            None => Some([0; FRAME_BYTES]),
+            None => Some(blank()),
         },
+    }
+}
+
+/// When the picture next changes: the colon's deadline for a sized face, if it blinks.
+pub fn picture_step_ms(clock: &Clock, ms_of_second: u16) -> Option<u64> {
+    (clock.colon_blink && clock.face.size().is_some()).then(|| {
+        let ms = u64::from(ms_of_second);
+        if ms < 500 { 500 - ms } else { 1000 - ms }
+    })
+}
+
+/// A temporary face is shown for `seconds`, five seconds by default, an hour at most.
+pub const TEMPORARY_MS: i64 = 5_000;
+pub const TEMPORARY_MAX_S: i32 = 3600;
+
+pub fn temporary_ms(seconds: i32) -> i64 {
+    if seconds > 0 {
+        i64::from(seconds.min(TEMPORARY_MAX_S)) * 1000
+    } else {
+        TEMPORARY_MS
     }
 }
 
@@ -153,7 +198,12 @@ mod tests {
     #[test]
     fn face_labels_round_trip_and_stock_comes_first() {
         let labels: Vec<_> = Face::all().map(Face::label).collect();
-        assert_eq!(labels, ["Stock", "Off", "Large", "Middle", "Small"]);
+        assert_eq!(
+            labels,
+            [
+                "Stock", "Off", "Large", "Middle", "Small", "Smile", "Joy", "Surprise"
+            ]
+        );
         for f in Face::all() {
             assert_eq!(Face::parse(f.label()), Some(f));
         }
@@ -161,6 +211,10 @@ mod tests {
         assert_eq!(Face::Stock.size(), None);
         assert_eq!(Face::Off.size(), None);
         assert_eq!(Face::Small.size(), Some(Size::Small));
+        assert_eq!(Face::Smile.size(), None);
+        assert_eq!(Face::Smile.stock_index(), Some(0));
+        assert_eq!(Face::Surprise.stock_index(), Some(2));
+        assert_eq!(Face::Large.stock_index(), None);
     }
 
     #[test]
@@ -192,7 +246,7 @@ mod tests {
         let mut c = Clock::default();
         assert_eq!(rest(&c, &fonts, 1, 2, true), None, "Stock: io.sdk's screen");
         c.face = Face::Off;
-        assert_eq!(rest(&c, &fonts, 1, 2, true), Some([0; FRAME_BYTES]));
+        assert_eq!(rest(&c, &fonts, 1, 2, true), Some(blank()));
         c.face = Face::Large;
         assert_eq!(
             rest(&c, &fonts, 21, 7, true),
@@ -207,7 +261,7 @@ mod tests {
         c.face = Face::Middle;
         assert_eq!(
             rest(&c, &fonts, 1, 2, true),
-            Some([0; FRAME_BYTES]),
+            Some(blank()),
             "no font for the size: dark"
         );
         c.format = Format::H12;
@@ -219,7 +273,7 @@ mod tests {
                 12,
                 5,
                 true,
-                true
+                false
             ))
         );
         assert_eq!(
@@ -233,5 +287,30 @@ mod tests {
             )),
             "12h: no leading zero"
         );
+        c.face = Face::Smile;
+        assert_eq!(
+            rest(&c, &fonts, 1, 2, true),
+            Some(blank()),
+            "a stock face is animated: the screen thread plays it"
+        );
+    }
+
+    #[test]
+    fn the_picture_steps_at_the_colon() {
+        let mut c = Clock::default();
+        assert_eq!(picture_step_ms(&c, 750), None, "Stock");
+        c.face = Face::Large;
+        assert_eq!(picture_step_ms(&c, 499), Some(1));
+        assert_eq!(picture_step_ms(&c, 500), Some(500));
+        c.colon_blink = false;
+        assert_eq!(picture_step_ms(&c, 499), None);
+    }
+
+    #[test]
+    fn a_temporary_picture_stays_five_seconds_by_default_and_an_hour_at_most() {
+        assert_eq!(temporary_ms(0), TEMPORARY_MS);
+        assert_eq!(temporary_ms(-3), TEMPORARY_MS);
+        assert_eq!(temporary_ms(30), 30_000);
+        assert_eq!(temporary_ms(99_999), 3_600_000);
     }
 }

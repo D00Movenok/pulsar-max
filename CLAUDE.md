@@ -163,11 +163,33 @@ and restore it as above.
   the speaker reference (capture channels 13-14, HA media), sharing the screen with io.sdk's clock
   and animations through a `mmap` of `fb4` (`max-core/src/screen.rs`); io.sdk rewrites the clock
   every second, so the daemon holds the fb lock with back-to-back pans while a rewrite is due and
-  puts its frame back before io.sdk's pan runs (docs/architecture.md, "Экран"). Never read() or
+  puts its frame back before io.sdk's pan runs (docs/architecture.md, "Экран"). On a known grid
+   the holders hold the lock only around io.sdk's due tick (`ScreenOwner::clock_tick_ms`: from
+   2.5 ms before the predicted tick to 2 ms after it), and for the whole spin only in a hunt —
+   every pan is a frame to the LED
+   controller, which shows each one, so a long run of pans plays back as a hitch. Never read() or
   write() `fb4`: the driver pushes the current memory on both. When music is off, the same
   thread holds the rest picture — the time in io.sdk's own clock fonts (`max-core/src/clock.rs`):
   fonts load at start, the thread reads the wall-clock time itself, and the controller only
-  sends the settings (`Rest`). The API copy announces the clock with `has_clock: true` and the
+  sends the settings (`Rest`). The thread keeps one temporary layer (`ShowFace`) over the chosen
+  face (HA's `clock_show_face`) and computes the rest picture's change deadline — the colon
+  blink or the layer's end — and wakes to it. The rest picture is also the stock's own smiles (Clock face options `Smile`,
+   `Joy`, `Surprise`): `max-core/src/gifanim.rs` decodes the stock's composited GIFs —
+   `Animation::seamless_run` cuts Alice's dot from the stock's emotions (the face loops where
+   its ends match) — and takes each frame by the time since the face was chosen, so a yield to
+   io.sdk, the temporary layer
+   and music pause a smile without shifting it. The run loop keeps a rest deadline and wakes for
+   every frame of it — the deadline also ends a guard slice; the reels load lazily from io.sdk's
+   `ANIM_DIR` the first time a smile is asked for, and missing or broken files leave the face
+   dark after one warning. The voice layer (`max_core::screen::Voice`: its films load from
+   `ANIM_DIR` at the daemon's first `Cmd::Rest`, whatever the face, never at a film's first frame;
+   frames by the clock
+   like the smiles') comes before the spectrogram and the rest
+   picture; the controller forwards `Ui` and «Voice indication», and `Animation::then` joins the
+   stock's activation and its transition for the listening intro. The films show in `Stock` too —
+   the thread takes the screen for a film (as `clock_show_face` does) and hands it back after the
+   out film; `ScreenOwner` keeps io.sdk's tick grid across shows, and a hunt never floods while
+   the picture moves (`Hold`). The API copy announces the clock with `has_clock: true` and the
   patch flag `clock_core_only: true`.
 - **Identity.** ESPHome name `yandex-max-` + last 6 hex digits of the `wlan0` MAC (same scheme
   as pulsar); the platform is checked via `ro.yndx.quasar.platform`, since the devicetree has no

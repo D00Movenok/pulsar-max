@@ -17,7 +17,7 @@ use max_core::screen::{ScreenChoice, ScreenCmd, Viz, playback_started, screen_so
 use max_core::settings::{self, Settings};
 use pulsar_core::Timers;
 use pulsar_esphome::{
-    AnnounceRequest, ApiEvent, ApiHandle, BinarySensorId, EventId, MediaCommand,
+    ActionId, AnnounceRequest, ApiEvent, ApiHandle, BinarySensorId, EventId, MediaCommand,
     MediaCommandRequest, MediaState, NumberId, SelectId, SensorId, SwitchId, TimerEvent,
     UpdateState, VaEvent,
 };
@@ -158,6 +158,7 @@ impl Controller {
     fn apply_clock(&mut self) {
         if let Some(s) = &self.fx.screen {
             s.rest(self.settings.clock);
+            s.set_voice_indication(self.settings.voice_indication);
         }
     }
 
@@ -420,6 +421,26 @@ impl Controller {
                 self.apply_clock();
                 self.fx.api.publish_switch(SwitchId::ClockColonBlink, on);
             }
+            ApiEvent::Action {
+                id: ActionId::ClockShowFace,
+                value,
+                seconds,
+            } => {
+                let face = if value.is_empty() {
+                    None
+                } else {
+                    Face::parse(&value)
+                };
+                if value.is_empty() || face.is_some() {
+                    info!(
+                        "screen: face {} for {seconds} s",
+                        if value.is_empty() { "none" } else { &value }
+                    );
+                    if let Some(s) = &self.fx.screen {
+                        s.show_face(face, seconds);
+                    }
+                }
+            }
             ApiEvent::Time { posix_tz, .. } => {
                 // set_tz writes the environment: only when HA's zone really changes. A line break would
                 // inject keys into settings.conf on the next load.
@@ -580,6 +601,9 @@ impl Controller {
                 self.store_settings();
                 if let Some(r) = &self.fx.ring {
                     r.set_voice_indication(on);
+                }
+                if let Some(s) = &self.fx.screen {
+                    s.set_voice_indication(on);
                 }
             }
             SwitchId::WakeSound => {
@@ -801,6 +825,9 @@ impl Effects for Fx {
     fn show(&mut self, ui: Ui) {
         if let Some(r) = &self.ring {
             r.show(ui);
+        }
+        if let Some(s) = &self.screen {
+            s.show_ui(ui);
         }
     }
 }

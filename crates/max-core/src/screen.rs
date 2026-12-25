@@ -70,6 +70,142 @@ pub fn playback_started(prev: PlayState, next: PlayState) -> bool {
     }
 }
 
+use crate::dialog::Ui;
+
+/// The stock films of the voice layer: one per dialog state, the error and the timer's bell,
+/// and the stock's out film that ends a dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Film {
+    Listening,
+    Thinking,
+    Speaking,
+    Error,
+    TimerBell,
+    Out,
+}
+
+impl Film {
+    pub const COUNT: usize = 6;
+
+    /// Every film, in the order of the slots.
+    pub const ALL: [Film; Film::COUNT] = [
+        Film::Listening,
+        Film::Thinking,
+        Film::Speaking,
+        Film::Error,
+        Film::TimerBell,
+        Film::Out,
+    ];
+
+    /// The slot in the daemon's film table, in the order of the enumeration.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The stock's error film is 100 frames of 20 ms; the voice layer shows it once, then ends.
+pub(crate) const ERROR_FILM_MS: u64 = 2_000;
+/// The stock's out film is 38 frames of 20 ms; the voice layer shows it once, then ends.
+pub(crate) const OUT_FILM_MS: u64 = 760;
+
+/// The stock's dialog films.
+fn is_dialog(film: Film) -> bool {
+    matches!(film, Film::Listening | Film::Thinking | Film::Speaking)
+}
+
+/// The films the voice layer shows once: each ends with its length.
+fn plays_once(film: Film) -> bool {
+    matches!(film, Film::Error | Film::Out)
+}
+
+/// Which stock film the voice layer shows and since when: the loops hold until the state moves
+/// on, the once-films end with their length.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Voice {
+    film: Option<Film>,
+    since_ms: i64,
+    /// The HA «Voice indication» switch: off, the dialog films do not show.
+    indication: bool,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Self {
+            film: None,
+            since_ms: 0,
+            indication: true,
+        }
+    }
+}
+
+impl Voice {
+    pub fn film(&self) -> Option<Film> {
+        self.film
+    }
+
+    pub fn since_ms(&self) -> i64 {
+        self.since_ms
+    }
+
+    /// Shows the film of the assistant state `ui` from `now_ms`. The same film again does not
+    /// restart; a new film starts at `now_ms`.
+    pub fn show(&mut self, ui: Ui, now_ms: i64) {
+        let next = match ui {
+            // The error and the bell show whatever the indication switch says.
+            Ui::TimerRing => Some(Some(Film::TimerBell)),
+            Ui::Error => Some(Some(Film::Error)),
+            Ui::Listening => self.indication.then_some(Some(Film::Listening)),
+            Ui::Thinking => self.indication.then_some(Some(Film::Thinking)),
+            Ui::Speaking => self.indication.then_some(Some(Film::Speaking)),
+            Ui::Idle => match self.film {
+                // A dialog ends with the stock's out film; the bell stops with its state; the
+                // error and the out film run out by themselves and are not followed.
+                Some(film) if is_dialog(film) => Some(Some(Film::Out)),
+                Some(Film::TimerBell) => Some(None),
+                _ => None,
+            },
+        };
+        match next {
+            Some(Some(film)) => {
+                if self.film != Some(film) {
+                    self.film = Some(film);
+                    self.since_ms = now_ms;
+                }
+            }
+            Some(None) => self.film = None,
+            None => {}
+        }
+    }
+
+    /// The «Voice indication» switch: off stops a showing dialog film at once; turning it on
+    /// starts nothing, the film comes with the next state change.
+    pub fn set_voice_indication(&mut self, on: bool) {
+        self.indication = on;
+        if !on && self.film.is_some_and(is_dialog) {
+            self.film = None;
+        }
+    }
+
+    /// A once-film is over this long after it began; loops never end by themselves.
+    pub fn ended(&self, now_ms: i64) -> bool {
+        match self.film {
+            Some(film) if plays_once(film) => {
+                let len_ms = if film == Film::Error {
+                    ERROR_FILM_MS
+                } else {
+                    OUT_FILM_MS
+                };
+                now_ms - self.since_ms >= len_ms as i64
+            }
+            _ => false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.film = None;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenCmd {
     /// `restart`: start the style afresh (filters reset).
@@ -187,7 +323,6 @@ impl ScreenOwner {
             self.seen = None;
             self.ours = None;
             self.last_foreign_ms = None;
-            self.tick_ms = None;
             self.fed_ms = None;
         }
         self.showing = true;
@@ -219,8 +354,16 @@ impl ScreenOwner {
             .filter(|_| now_ms - confirmable_ms <= GRID_STALE_MS)
     }
 
+    /// When io.sdk's clock writes next, if its grid is known.
+    pub fn clock_tick_ms(&self, now_ms: i64) -> Option<i64> {
+        Some(Self::next_tick(
+            self.grid(now_ms)?,
+            now_ms.max(self.yield_until_ms),
+        ))
+    }
+
     fn grid_window(&self, now_ms: i64) -> Option<std::ops::Range<i64>> {
-        let at = Self::next_tick(self.grid(now_ms)?, now_ms.max(self.yield_until_ms));
+        let at = self.clock_tick_ms(now_ms)?;
         Some(at - WATCH_BEFORE_MS..at + WATCH_AFTER_MS)
     }
 
@@ -359,6 +502,16 @@ impl ScreenOwner {
         if !self.showing {
             return None;
         }
+        // The first frame of a show: io.sdk keeps one tick grid while it lives, so a grid
+        // remembered from an earlier show is trusted, however long ago it was; without one the
+        // clock is hunted for a whole period. Only then can the stale rule drop the grid.
+        if self.ours.is_none() {
+            if self.tick_ms.is_some() {
+                self.grid_confirmed_ms = now_ms;
+            } else {
+                self.hunt(now_ms, HUNT_MS);
+            }
+        }
         self.forget_stale_grid(now_ms);
         let since = self.fed_ms.replace(now_ms).unwrap_or(now_ms);
         if self.seen.is_some_and(|s| s != *current) {
@@ -368,9 +521,6 @@ impl ScreenOwner {
         if now_ms < self.yield_until_ms {
             self.seen = Some(*current);
             return None;
-        }
-        if self.ours.is_none() {
-            self.hunt(now_ms, HUNT_MS);
         }
         self.seen = Some(*next);
         self.ours = Some(*next);
@@ -404,6 +554,7 @@ impl ScreenOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialog::Ui;
 
     #[test]
     fn every_option_parses_back_and_random_comes_first_after_off() {
@@ -782,6 +933,29 @@ mod tests {
             assert_eq!(s.tick_ms, Some(grid), "at {at}");
             assert!(!s.hunting(at), "at {at}");
         }
+    }
+
+    #[test]
+    fn the_due_tick_is_the_middle_of_the_window_and_nothing_without_a_grid() {
+        let mut s = ScreenOwner::default();
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(5));
+        assert_eq!(s.clock_tick_ms(0), None, "phase unknown: nothing is due");
+        s.frame(200, &frame(5), &frame(5));
+        assert_eq!(s.guard(227, &frame(1)), Some(frame(5)));
+        assert_eq!(
+            s.clock_tick_ms(227),
+            Some(1_227),
+            "the caught tick, a period later"
+        );
+        assert_eq!(s.clock_tick_ms(1_227), Some(1_227), "the due moment itself");
+        assert_eq!(
+            s.clock_tick_ms(1_251),
+            Some(1_227),
+            "inside its window, after it"
+        );
+        assert_eq!(s.clock_tick_ms(1_252), Some(2_227), "the next one");
+        assert_eq!(s.clock_tick_ms(9_000), None, "the grid is stale");
     }
 
     #[test]
@@ -1396,29 +1570,65 @@ mod tests {
     }
 
     #[test]
-    fn a_new_show_hunts_the_clock_again() {
-        let mut s = with_rhythm();
-        s.stop(2_100);
-        s.start(&frame(3));
-        s.frame(2_200, &frame(3), &frame(5));
+    fn a_new_show_keeps_the_grid_until_a_tick_is_missed_on_it() {
+        // The first show without a grid: a whole period is hunted, as before.
+        let mut s = ScreenOwner::default();
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(5));
         assert_eq!(s.tick_ms, None);
-        assert_eq!(s.watch(2_200), Some(2_200..3_225));
+        assert_eq!(s.watch(0), Some(0..1_025));
 
+        // A show after a show with a known grid: the grid is kept and trusted from the first
+        // frame, and a catch in its window confirms it.
         let mut c = ScreenOwner::default();
         c.start(&frame(1));
         c.frame(0, &frame(1), &frame(5));
-        c.guard(100, &frame(2));
-        c.stop(200);
+        c.frame(990, &frame(5), &frame(5));
+        assert_eq!(c.guard(1_000, &frame(1)), Some(frame(5)));
+        assert_eq!(c.tick_ms, Some(1_000));
+        c.stop(1_100);
         c.start(&frame(1));
-        c.frame(1_090, &frame(1), &frame(5));
-        assert_eq!(c.guard(1_100, &frame(2)), Some(frame(5)));
-        assert!(c.tick_ms.is_none(), "a catch of the last show is forgotten");
+        c.frame(1_900, &frame(5), &frame(5));
+        assert_eq!(c.tick_ms, Some(1_000), "the grid survives a new show");
+        assert_eq!(
+            c.watch(1_900),
+            Some(1_985..2_025),
+            "the window around the due tick, no hunt"
+        );
+        assert_eq!(c.guard(2_000, &frame(1)), Some(frame(5)));
+        assert_eq!(c.tick_ms, Some(2_000), "the catch confirms the grid");
 
+        // The same after a long pause: io.sdk's grid outlives our absence.
+        let mut p = ScreenOwner::default();
+        p.start(&frame(1));
+        p.frame(0, &frame(1), &frame(5));
+        p.frame(990, &frame(5), &frame(5));
+        assert_eq!(p.guard(1_000, &frame(1)), Some(frame(5)));
+        p.stop(1_100);
+        p.start(&frame(1));
+        p.frame(61_900, &frame(5), &frame(5));
+        assert_eq!(
+            p.watch(61_900),
+            Some(61_985..62_025),
+            "trusted after a minute away, no hunt"
+        );
+        assert_eq!(p.guard(62_000, &frame(1)), Some(frame(5)));
+        assert_eq!(p.tick_ms, Some(62_000), "still on the grid");
+
+        // A tick missed on the remembered grid: after GRID_STALE_MS from the trusted first frame
+        // the grid is forgotten and the clock is hunted again.
         let mut k = ScreenOwner::default();
-        k.foreign_draw(0);
         k.start(&frame(1));
-        assert_eq!(k.frame(1_190, &frame(40), &frame(5)), None);
-        assert_eq!(k.watch(1_250), None, "nothing of ours drawn yet");
+        k.frame(0, &frame(1), &frame(5));
+        k.frame(990, &frame(5), &frame(5));
+        assert_eq!(k.guard(1_000, &frame(1)), Some(frame(5)));
+        k.stop(1_100);
+        k.start(&frame(1));
+        k.frame(1_900, &frame(5), &frame(5));
+        assert_eq!(k.tick_ms, Some(1_000));
+        k.frame(6_910, &frame(5), &frame(5));
+        assert_eq!(k.tick_ms, None, "GRID_STALE_MS passed without a catch");
+        assert_eq!(k.watch(6_910), Some(6_910..7_935), "hunted again");
     }
 
     #[test]
@@ -1428,5 +1638,94 @@ mod tests {
         s.frame(0, &frame(1), &frame(5));
         s.start(&frame(5));
         assert_eq!(s.stop(40), Some(frame(1)));
+    }
+
+    #[test]
+    fn a_dialog_runs_listening_thinking_answer_and_then_out_once() {
+        let mut v = Voice::default();
+        assert_eq!(v.film(), None);
+        v.show(Ui::Listening, 0);
+        assert_eq!(v.film(), Some(Film::Listening));
+        assert_eq!(v.since_ms(), 0);
+        v.show(Ui::Listening, 900);
+        assert_eq!(
+            v.since_ms(),
+            0,
+            "the same state again does not restart the film"
+        );
+        v.show(Ui::Thinking, 4_000);
+        v.show(Ui::Speaking, 5_000);
+        assert_eq!(v.film(), Some(Film::Speaking));
+        v.show(Ui::Idle, 9_000);
+        assert_eq!(
+            v.film(),
+            Some(Film::Out),
+            "the dialog ends with the stock's out film"
+        );
+        assert_eq!(v.since_ms(), 9_000);
+        assert!(!v.ended(9_759));
+        assert!(v.ended(9_760), "…once");
+        v.clear();
+        assert_eq!(v.film(), None);
+        v.show(Ui::Idle, 9_800);
+        assert_eq!(v.film(), None, "nothing was showing: no second out film");
+    }
+
+    #[test]
+    fn the_error_and_the_timer_bell_show_whatever_voice_indication_says() {
+        let mut v = Voice::default();
+        v.set_voice_indication(false);
+        v.show(Ui::Listening, 0);
+        assert_eq!(v.film(), None, "voice indication off: no dialog films");
+        v.show(Ui::Error, 100);
+        assert_eq!(v.film(), Some(Film::Error), "the error always shows");
+        assert!(!v.ended(2_099) && v.ended(2_100));
+        v.show(Ui::TimerRing, 3_000);
+        assert_eq!(v.film(), Some(Film::TimerBell));
+        assert!(!v.ended(600_000), "the bell loops");
+        v.show(Ui::Idle, 7_000);
+        assert_eq!(v.film(), None, "the bell stops, and no out film follows it");
+        v.show(Ui::Speaking, 7_100);
+        assert_eq!(v.film(), None, "still off");
+        v.set_voice_indication(true);
+        v.show(Ui::Thinking, 7_300);
+        assert_eq!(v.film(), Some(Film::Thinking));
+    }
+
+    #[test]
+    fn voice_indication_off_stops_a_running_dialog_film() {
+        let mut v = Voice::default();
+        v.show(Ui::Listening, 0);
+        v.set_voice_indication(false);
+        assert_eq!(v.film(), None);
+        v.show(Ui::Idle, 600);
+        assert_eq!(v.film(), None, "no out film after a stopped one");
+    }
+
+    #[test]
+    fn a_dialog_cut_short_still_ends_with_out_and_the_error_replaces_all() {
+        let mut v = Voice::default();
+        v.show(Ui::Listening, 0);
+        v.show(Ui::Idle, 300);
+        assert_eq!(v.film(), Some(Film::Out));
+        v.show(Ui::Error, 400);
+        assert_eq!(
+            v.film(),
+            Some(Film::Error),
+            "the error replaces the out film"
+        );
+        v.show(Ui::Idle, 500);
+        assert_eq!(
+            v.film(),
+            Some(Film::Error),
+            "it runs out by itself: no out film after it"
+        );
+    }
+
+    #[test]
+    fn films_index_their_slots() {
+        for (i, film) in Film::ALL.into_iter().enumerate() {
+            assert_eq!(film.index(), i);
+        }
     }
 }

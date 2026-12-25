@@ -5,9 +5,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use log::{info, warn};
-use max_core::clock::{Clock, Fonts, colon_on, rest};
+use max_core::clock::{Clock, Face, Fonts, blank, colon_on, picture_step_ms, rest, temporary_ms};
 use max_core::clockfont::{Font, Size};
-use max_core::screen::{FRAME_BYTES, Frame, ScreenOwner, Source};
+use max_core::dialog::Ui;
+use max_core::gifanim::{Animation, Reel, SMILE_ROUNDS};
+use max_core::screen::{FRAME_BYTES, Film, Frame, ScreenOwner, Source, Voice};
 use max_core::spectrogram::{Analyzer, Spectrogram, Spectrum, Style};
 use max_core::spectrum_sync::{MusicChunk, MusicSource, TapFormat};
 
@@ -24,7 +26,27 @@ const SPEAKER_RATE: u32 = 48_000;
 const POLL: Duration = Duration::from_millis(100);
 /// A clock hunt lasts seconds; between its slices the run loop serves the audio feeds.
 const GUARD_SLICE_NS: i64 = 10_000_000;
+/// The lock is taken this long before io.sdk's clock is due: one of our own pans may have begun
+/// just before and holds the lock up to 1.9 ms — past the tick — unless the holders are queued
+/// first; the grid is known to a millisecond, the clock to a tenth of one.
+const HOLD_BEFORE_NS: i64 = 2_500_000;
+/// …and given up this long after the due moment: the tick lies in its first millisecond, and
+/// io.sdk's pan, waiting for the lock, then runs.
+const HOLD_AFTER_NS: i64 = 2_000_000;
+
+/// Whether the holders may flood: a hunt with them is a second of hitches for anything that
+/// moves — a voice film or a stock smile — so there the spin works alone and a lost race costs
+/// one brief foreign frame.
+#[derive(Clone, Copy)]
+enum Hold {
+    Always,
+    /// Around io.sdk's due clock tick, in nanoseconds.
+    Around(i64),
+    Never,
+}
+
 const FONT_DIR: &str = "/data/data/com.yandex.io.sdk/files/system/frontal_animation/fonts";
+const ANIM_DIR: &str = "/data/data/com.yandex.io.sdk/files/system/frontal_animation/25x16";
 
 /// The idle picture's settings: the clock face HA picked.
 pub type Rest = Clock;
@@ -47,6 +69,81 @@ fn load_font(size: Size) -> Option<Font> {
     }
 }
 
+fn load_anim(rel: &str) -> Result<Animation, String> {
+    let gif = std::fs::read(std::path::Path::new(ANIM_DIR).join(rel))
+        .map_err(|e| format!("{rel}: {e}"))?;
+    Animation::parse(&gif).map_err(|e| format!("{rel}: {e}"))
+}
+
+/// The stock smiles as reels: the smile appears once, shimmers in rounds and winks after every
+/// `SMILE_ROUNDS`-th; joy and surprise are single films.
+fn face_reel(face: Face) -> Result<Reel, String> {
+    match face {
+        Face::Smile => Reel::new(
+            Some(load_anim(
+                "scenario_emotion/25x16_Smile_AnimateIn_Output.gif",
+            )?),
+            load_anim("scenario_emotion/25x16_Smile_Neutral_Output.gif")?,
+            SMILE_ROUNDS,
+            Some(load_anim("scenario_emotion/25x16_Smile_Wink_Output.gif")?),
+        ),
+        Face::Joy => Reel::new(None, load_anim("emotion/joy.gif")?.seamless_run(), 1, None),
+        Face::Surprise => Reel::new(
+            None,
+            load_anim("emotion/surprise.gif")?.seamless_run(),
+            1,
+            None,
+        ),
+        // Only a stock face has a slot; the caller comes through `stock_index`.
+        _ => Err("not a stock face".into()),
+    }
+}
+
+/// A stock film of the voice assistant's states, loaded the first time it is asked for.
+enum Loaded {
+    /// Runs until the state changes.
+    Loop(Reel),
+    /// Runs once; the voice layer ends with it.
+    Once(Animation),
+}
+
+/// The voice films. Listening opens with the stock's activation and its transition into the
+/// listening loop (without the transition the orb jumps); the stock's other transition,
+/// `04-listening-to-answer`, is left out: our dialogs pass through thinking before an answer.
+fn load_film(film: Film) -> Result<Loaded, String> {
+    Ok(match film {
+        Film::Listening => Loaded::Loop(Reel::new(
+            Some(
+                load_anim("oknix/01-activation.gif")?
+                    .then(load_anim("oknix/02-activation-to-listening.gif")?),
+            ),
+            load_anim("oknix/03-listening-loop.gif")?,
+            1,
+            None,
+        )?),
+        Film::Thinking => Loaded::Loop(Reel::new(
+            None,
+            load_anim("oknix/05-thinking-loop.gif")?,
+            1,
+            None,
+        )?),
+        Film::Speaking => Loaded::Loop(Reel::new(
+            None,
+            load_anim("oknix/06-answer-loop.gif")?,
+            1,
+            None,
+        )?),
+        Film::TimerBell => Loaded::Loop(Reel::new(
+            None,
+            load_anim("timer/25x16_timer_bell.gif")?,
+            1,
+            None,
+        )?),
+        Film::Error => Loaded::Once(load_anim("25x16_Error.gif")?),
+        Film::Out => Loaded::Once(load_anim("oknix/00-out.gif")?),
+    })
+}
+
 /// The station's clock fonts; a missing or broken size stays `None` and its face goes dark.
 fn load_fonts() -> Fonts {
     Fonts {
@@ -56,9 +153,11 @@ fn load_fonts() -> Fonts {
     }
 }
 
-fn rest_frame(clock: &Rest, fonts: &Fonts, now: (u8, u8, u16)) -> Option<Frame> {
-    let (hour, minute, ms) = now;
-    rest(clock, fonts, hour, minute, colon_on(clock.colon_blink, ms))
+/// `clock_show_face`: any select option on screen for a while, above the configured face.
+struct Overlay {
+    face: Face,
+    since_ms: i64,
+    until_ms: i64,
 }
 
 #[derive(Debug)]
@@ -70,6 +169,12 @@ enum Cmd {
     },
     Hide,
     Rest(Rest),
+    ShowFace {
+        face: Option<Face>,
+        seconds: i32,
+    },
+    Ui(Ui),
+    VoiceIndication(bool),
     ForeignDraw,
 }
 
@@ -195,6 +300,18 @@ impl ScreenHandle {
         self.send(Cmd::Rest(rest));
     }
 
+    pub fn show_face(&self, face: Option<Face>, seconds: i32) {
+        self.send(Cmd::ShowFace { face, seconds });
+    }
+
+    pub fn show_ui(&self, ui: Ui) {
+        self.send(Cmd::Ui(ui));
+    }
+
+    pub fn set_voice_indication(&self, on: bool) {
+        self.send(Cmd::VoiceIndication(on));
+    }
+
     pub fn foreign_draw(&self) {
         self.send(Cmd::ForeignDraw);
     }
@@ -305,6 +422,17 @@ struct Screen<'a> {
     overflow_logged: bool,
     fonts: Fonts,
     rest: Rest,
+    /// Any select option shown above the chosen face for a while.
+    overlay: Option<Overlay>,
+    /// The stock smile reels: the outer `None` — not loaded yet, the inner — load failed.
+    faces: [Option<Option<Reel>>; 3],
+    /// When the current face was chosen; a stock face takes its frame from this clock, so a
+    /// yield to io.sdk or music pauses the film without shifting it.
+    rest_since_ms: i64,
+    /// The voice films: the outer `None` — not loaded yet, the inner — load failed.
+    films: Vec<Option<Option<Loaded>>>,
+    /// Which voice film is showing and since when.
+    voice: Voice,
     /// The computed idle picture; `None` — Stock, io.sdk draws its own clock.
     idle: Option<Frame>,
 }
@@ -377,28 +505,42 @@ impl Screen<'_> {
             Cmd::Hide => {
                 self.release_lock();
                 self.set_source(None);
-                if self.idle.is_some() {
-                    self.idle = rest_frame(&self.rest, &self.fonts, sys::local_time());
-                    self.owner.set_idle(self.idle);
+                let (frame, _) = self.rest_now(now_ms(monotonic_ns()));
+                if frame != self.idle {
+                    self.idle = frame;
+                    self.owner.set_idle(frame);
                 }
-                self.stop_into_idle();
+                // A voice film keeps the screen: the rest picture comes when the film is over.
+                if self.voice.film().is_none() {
+                    self.stop_into_idle();
+                }
             }
             Cmd::Rest(rest) => {
-                self.rest = rest;
-                let music = self.source.is_some();
-                self.idle = rest_frame(&self.rest, &self.fonts, sys::local_time());
-                self.owner.set_idle(self.idle);
-                match (self.idle, music) {
-                    (None, false) if self.owner.showing() => self.hide_idle(),
-                    (Some(f), false) => {
-                        if !self.owner.showing() {
-                            let current = self.read();
-                            self.owner.start(&current);
-                        }
-                        self.show_still(&f);
-                    }
-                    _ => {}
+                if rest.face != self.rest.face {
+                    self.rest_since_ms = now_ms(monotonic_ns());
                 }
+                // Before anything moves: a film loaded at its first showing stalls the whole
+                // screen on the film's first frame.
+                self.preload_films();
+                self.rest = rest;
+                self.picture_changed();
+            }
+            Cmd::ShowFace { face, seconds } => {
+                let now = now_ms(monotonic_ns());
+                self.overlay = face.map(|face| Overlay {
+                    face,
+                    since_ms: now,
+                    until_ms: now + temporary_ms(seconds),
+                });
+                self.picture_changed();
+            }
+            Cmd::Ui(ui) => {
+                self.voice.show(ui, now_ms(monotonic_ns()));
+                self.picture_changed();
+            }
+            Cmd::VoiceIndication(on) => {
+                self.voice.set_voice_indication(on);
+                self.picture_changed();
             }
             Cmd::ForeignDraw => self.owner.foreign_draw(now_ms(monotonic_ns())),
         }
@@ -407,14 +549,6 @@ impl Screen<'_> {
     fn release_lock(&self) {
         if let Some(h) = &self.holder {
             h.release();
-        }
-    }
-
-    fn show_still(&mut self, f: &Frame) {
-        let current = self.read();
-        if let Some(drawn) = self.owner.frame(now_ms(monotonic_ns()), &current, f) {
-            self.write(&drawn);
-            self.last_drawn = drawn;
         }
     }
 
@@ -432,35 +566,159 @@ impl Screen<'_> {
         self.stop_into_idle();
     }
 
-    /// How long until the colon blinks; a new minute is caught by the regular poll.
-    fn keep(&mut self) -> Option<Duration> {
-        if self.source.is_some() || !self.owner.showing() || self.idle.is_none() {
-            return None;
+    /// A stock face, loaded from the stock's files the first time it is asked for; `None` when they
+    /// are missing or broken (one warning per face, then dark).
+    fn face_reel_of(&mut self, face: Face) -> Option<&Reel> {
+        let i = face.stock_index()?;
+        let slot = &mut self.faces[i];
+        slot.get_or_insert_with(|| match face_reel(face) {
+            Ok(reel) => Some(reel),
+            Err(e) => {
+                warn!("screen: {}: {e}", face.label());
+                None
+            }
+        })
+        .as_ref()
+    }
+
+    /// The rest picture right now and when it changes next.
+    fn rest_now(&mut self, now: i64) -> (Option<Frame>, Option<Duration>) {
+        let (clock, since_ms, over_ms) = match &self.overlay {
+            Some(o) if now < o.until_ms => (
+                Clock {
+                    face: o.face,
+                    ..self.rest
+                },
+                o.since_ms,
+                Some(o.until_ms - now),
+            ),
+            _ => (self.rest, self.rest_since_ms, None),
+        };
+        if clock.face.stock_index().is_some() {
+            // A stock face is a film: its frame comes from the clock, its deadline from the frames.
+            return match self.face_reel_of(clock.face) {
+                Some(reel) => {
+                    let (frame, until) = reel.at((now - since_ms).max(0) as u64);
+                    (Some(*frame), Some(Duration::from_millis(until)))
+                }
+                // The stock's files are missing: dark until the film is over or the next poll.
+                None => (
+                    Some(blank()),
+                    Some(over_ms.map_or(POLL, |ms| Duration::from_millis(ms as u64))),
+                ),
+            };
         }
         let (h, m, ms) = sys::local_time();
-        let next = rest_frame(&self.rest, &self.fonts, (h, m, ms));
-        let until = if self.rest.colon_blink && self.rest.face.size().is_some() {
-            Some(Duration::from_millis(u64::from(if ms < 500 {
-                500 - ms
-            } else {
-                1000 - ms
-            })))
-        } else {
-            None
-        };
-        let Some(f) = next else { return until };
-        let now = now_ms(monotonic_ns());
-        if next != self.idle {
-            self.idle = next;
-            self.owner.set_idle(next);
+        let frame = rest(&clock, &self.fonts, h, m, colon_on(clock.colon_blink, ms));
+        let until = [
+            picture_step_ms(&clock, ms),
+            over_ms.map(u64::try_from).and_then(Result::ok),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(Duration::from_millis);
+        (frame, until)
+    }
+
+    /// The picture's source changed: show it now — the voice layer's frame, or the rest picture
+    /// without music.
+    fn picture_changed(&mut self) {
+        if self.voice.film().is_some() || self.source.is_none() {
+            self.keep();
         }
+    }
+
+    /// The voice films, loaded from the stock's files at the first `Cmd::Rest`, in `Stock` too:
+    /// no film begins with a load.
+    fn preload_films(&mut self) {
+        for film in Film::ALL {
+            let _ = self.film_of(film);
+        }
+    }
+
+    /// A voice film, loaded from the stock's files the first time it is asked for; `None` when
+    /// they are missing or broken (one warning per film).
+    fn film_of(&mut self, film: Film) -> Option<&Loaded> {
+        self.films[film.index()]
+            .get_or_insert_with(|| match load_film(film) {
+                Ok(loaded) => Some(loaded),
+                Err(e) => {
+                    warn!("screen: voice film {e}");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// The voice layer's frame by the clock and how long until it changes; `None` when the film's
+    /// files are missing or broken (one warning per film) or the film is over.
+    fn voice_frame(&mut self, now: i64) -> Option<(Frame, Duration)> {
+        let film = self.voice.film()?;
+        let t = (now - self.voice.since_ms()).max(0) as u64;
+        let loaded = self.film_of(film)?;
+        Some(match loaded {
+            Loaded::Loop(reel) => {
+                let (frame, until) = reel.at(t);
+                (*frame, Duration::from_millis(until))
+            }
+            Loaded::Once(film) => {
+                let (i, until) = film.at_once(t)?;
+                (film.frames()[i], Duration::from_millis(until))
+            }
+        })
+    }
+
+    /// Takes the screen if needed, feeds the owner a picture and puts it back when io.sdk has
+    /// drawn over it; nothing is written while io.sdk's overlay has the screen.
+    fn push_frame(&mut self, now: i64, f: &Frame) {
         let current = self.read();
-        if let Some(drawn) = self.owner.frame(now, &current, &f) {
+        if !self.owner.showing() {
+            self.owner.start(&current);
+        }
+        if let Some(drawn) = self.owner.frame(now, &current, f) {
             self.last_drawn = drawn;
             if self.in_memory != drawn {
                 self.write(&drawn);
             }
         }
+    }
+
+    /// The picture other than the spectrogram — the voice layer's frame, or the rest picture — and
+    /// how long until it changes. `None`: music without a voice film, `Stock`, or no deadline.
+    fn keep(&mut self) -> Option<Duration> {
+        let now = now_ms(monotonic_ns());
+        if self.voice.ended(now) {
+            self.voice.clear();
+        }
+        let layer = self.voice_frame(now);
+        // The film's files are missing or broken: the layer stays empty, and music or the rest
+        // picture go on as without a film.
+        if self.voice.film().is_some() && layer.is_none() {
+            self.voice.clear();
+        }
+        if let Some((f, until)) = layer {
+            self.push_frame(now, &f);
+            return Some(until);
+        }
+        if self.source.is_some() {
+            return None;
+        }
+        let (next, until) = self.rest_now(now);
+        let Some(f) = next else {
+            // A shown face is over and the choice is Stock: the screen goes back to io.sdk.
+            if self.owner.showing() {
+                self.idle = None;
+                self.owner.set_idle(None);
+                self.hide_idle();
+            }
+            return until;
+        };
+        if next != self.idle {
+            self.idle = next;
+            self.owner.set_idle(next);
+        }
+        self.push_frame(now, &f);
         until
     }
 
@@ -479,12 +737,44 @@ impl Screen<'_> {
         }
     }
 
-    /// Spins: our frame back in memory before io.sdk's pan copies it means the clock never shows.
-    fn guard_until(&mut self, end_ns: i64, tick_ns: Option<i64>) {
+    /// A voice film or a stock smile is running: the picture moves. A shown face counts while it
+    /// is on screen, the chosen one the rest of the time.
+    fn moving(&self, now_ms: i64) -> bool {
+        let face = self
+            .overlay
+            .as_ref()
+            .filter(|o| now_ms < o.until_ms)
+            .map_or(self.rest.face, |o| o.face);
+        self.voice.film().is_some() || face.stock_index().is_some()
+    }
+
+    fn hold_lock(&self, until_ns: i64) {
         if let Some(h) = &self.holder {
-            h.hold_until(end_ns);
+            h.hold_until(until_ns);
         }
+    }
+
+    /// Spins: our frame back in memory before io.sdk's pan copies it means the clock never shows.
+    /// Hunting, the lock is held for the whole spin. On a known grid (`Hold::Around` — io.sdk's
+    /// due tick) only around the due moment: every holder pan is a frame to the LED
+    /// controller, which shows each one, so a long run of them plays back as a hitch in whatever
+    /// moves on the screen.
+    fn guard_until(&mut self, end_ns: i64, tick_ns: Option<i64>, hold: Hold) {
+        let (hold_from_ns, hold_until_ns, catch_hold) = match hold {
+            Hold::Always => {
+                self.hold_lock(end_ns);
+                (None, end_ns, true)
+            }
+            Hold::Around(due) => (Some(due - HOLD_BEFORE_NS), due + HOLD_AFTER_NS, false),
+            // The holders are not touched at all: not to take the lock, not to release one.
+            Hold::Never => (None, end_ns, false),
+        };
+        let mut held = hold_from_ns.is_none();
         loop {
+            if !held && hold_from_ns.is_some_and(|from| monotonic_ns() >= from) {
+                self.hold_lock(hold_until_ns);
+                held = true;
+            }
             if self.fb.differs(&self.in_memory) {
                 let mut current = [0; FRAME_BYTES];
                 let took = self.in_memory == self.last_drawn;
@@ -498,8 +788,9 @@ impl Screen<'_> {
                 match self.owner.guard(ms, &current) {
                     Some(f) => {
                         self.settle(&f);
-                        if let Some(h) = &self.holder {
-                            h.hold_until(monotonic_ns() + PUSH_NS);
+                        // On a known grid the holders run on to their due bound without this.
+                        if catch_hold {
+                            self.hold_lock(monotonic_ns() + PUSH_NS);
                         }
                         self.write(&f);
                         return;
@@ -508,7 +799,10 @@ impl Screen<'_> {
                     None => self.in_memory = current,
                 }
                 if !self.watching(ms) {
-                    self.release_lock();
+                    // `Hold::Never` does not touch the holders at all.
+                    if !matches!(hold, Hold::Never) {
+                        self.release_lock();
+                    }
                     return;
                 }
             }
@@ -521,6 +815,10 @@ impl Screen<'_> {
     }
 
     fn draw(&mut self, spectrum: Option<&Spectrum>) {
+        // The voice layer has the screen: the spectrogram goes on when the film is over.
+        if self.voice.film().is_some() {
+            return;
+        }
         let Some(s) = self.spectrogram.as_mut() else {
             return;
         };
@@ -581,13 +879,24 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
         overflow_logged: false,
         fonts,
         rest: Rest::default(),
+        overlay: None,
+        faces: [None, None, None],
+        rest_since_ms: 0,
+        // `vec![None; Film::COUNT]` needs `Clone`, which `Loaded` is not.
+        films: (0..Film::COUNT).map(|_| None).collect(),
+        voice: Voice::default(),
         idle: None,
     };
     let mut audio_open = true;
+    // 0 — recalculate now.
+    let mut rest_due_ns: i64 = 0;
     loop {
         loop {
             match cmds.try_recv() {
-                Ok(cmd) => screen.command(cmd),
+                Ok(cmd) => {
+                    screen.command(cmd);
+                    rest_due_ns = 0;
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     screen.command(Cmd::Hide);
@@ -601,13 +910,26 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
             screen.tick(ns);
             continue;
         }
+        if ns >= rest_due_ns {
+            // keep() feeds the rest picture; None — music, Stock or no deadline — means: look again after a poll.
+            let wait = screen.keep().unwrap_or(POLL).max(Duration::from_millis(1));
+            rest_due_ns = ns + i64::try_from(wait.as_nanos()).unwrap_or(100_000_000);
+        }
         let ms = now_ms(ns);
         let watch = screen.owner.watch(ms);
+        // The next rest frame ends a guard slice: a stock face runs at its own pace under a hunt.
+        let slice_end = Some(tick.unwrap_or(rest_due_ns).min(rest_due_ns));
         if let Some(w) = watch.as_ref().filter(|w| w.contains(&ms)) {
             let end_ns = w.end * 1_000_000;
+            // A moving picture must not be flooded: see `Hold`.
+            let hold = match screen.owner.clock_tick_ms(ms) {
+                Some(due) => Hold::Around(due * 1_000_000),
+                None if screen.moving(ms) => Hold::Never,
+                None => Hold::Always,
+            };
             // Audio waits out a known window: a draw there could meet the tick unguarded.
             if !screen.owner.hunting(ms) {
-                screen.guard_until(end_ns, tick);
+                screen.guard_until(end_ns, slice_end, hold);
                 continue;
             }
             if audio_open {
@@ -620,21 +942,17 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
                     Err(TryRecvError::Disconnected) => audio_open = false,
                 }
             }
-            screen.guard_until(end_ns.min(ns + GUARD_SLICE_NS), tick);
-            continue;
-        }
-        let rest_until = screen.keep();
-        // keep() has just fed the owner: its windows are only known now.
-        let ms = now_ms(monotonic_ns());
-        let watch = screen.owner.watch(ms);
-        if watch.as_ref().is_some_and(|w| w.contains(&ms)) {
+            screen.guard_until(end_ns.min(ns + GUARD_SLICE_NS), slice_end, hold);
             continue;
         }
         let until_watch = watch
             .filter(|w| w.start > ms)
             .map(|w| Duration::from_millis(u64::try_from(w.start - ms).unwrap_or(0)));
         let until_tick = tick.map(|t| Duration::from_nanos(u64::try_from(t - ns).unwrap_or(0)));
-        let wait = [until_watch, until_tick, rest_until]
+        let until_rest = Some(Duration::from_nanos(
+            u64::try_from((rest_due_ns - ns).max(0)).unwrap_or(0),
+        ));
+        let wait = [until_watch, until_tick, until_rest]
             .into_iter()
             .flatten()
             .fold(POLL, Duration::min);
@@ -647,7 +965,10 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
             continue;
         }
         match cmds.recv_timeout(wait) {
-            Ok(cmd) => screen.command(cmd),
+            Ok(cmd) => {
+                screen.command(cmd);
+                rest_due_ns = 0;
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 screen.command(Cmd::Hide);

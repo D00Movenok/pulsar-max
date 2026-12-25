@@ -2,6 +2,7 @@
 //! frames 1-10 are the digits (2026-12-23-clock-face-design.md, "Шрифты и рендер"). This decodes
 //! that subset on the host and lays `HH:MM` out on the 25x16 screen.
 
+use crate::gif::{decode_lzw, sub_blocks};
 use crate::screen::{FRAME_BYTES, Frame, HEIGHT, WIDTH};
 
 /// Which of the station's three clock fonts a face uses.
@@ -203,21 +204,30 @@ impl Font {
     }
 }
 
+/// Left edges of the four digit cells of `HH:MM`: one blank column between every pair of
+/// neighbours and on both sides of the colon, like io.sdk's own clock (measured on the station,
+/// "23:18", middle font: digits 2, 7, 14, 19, colon 12); digits drawn cell to cell touch where a
+/// glyph fills its cell.
+pub(crate) fn cell_x(w: usize) -> [usize; 4] {
+    let x0 = (WIDTH - (4 * w + 5)) / 2;
+    [x0, x0 + w + 1, x0 + 2 * w + 4, x0 + 3 * w + 5]
+}
+
+/// The top of the digit-cell row, centered vertically.
+pub(crate) fn cell_y(h: usize) -> usize {
+    (HEIGHT - h) / 2
+}
+
 /// Lays `HH:MM` out, centered on the screen, lit pixels white and the rest black. Without the
 /// leading zero an hour below ten drops its tens: three cells instead of four.
 pub fn render_time(font: &Font, hour: u8, minute: u8, colon_on: bool, leading_zero: bool) -> Frame {
     let digit0 = font.digit(0);
     let (w, h) = (digit0.w, digit0.h);
     let short = !leading_zero && hour < 10;
-    // One blank column between every pair of neighbours and on both sides of the colon, like
-    // io.sdk's own clock (measured on the station, "23:18", middle font: digits 2, 7, 14, 19,
-    // colon 12); digits drawn cell to cell touch where a glyph fills its cell.
-    let x0 = if short {
-        (WIDTH - (3 * w + 4)) / 2
-    } else {
-        (WIDTH - (4 * w + 5)) / 2
-    };
-    let y0 = (HEIGHT - h) / 2;
+    let y0 = cell_y(h);
+    let [x1, x2, x3, x4] = cell_x(w);
+    // Three-cell layout when the leading zero drops: its own centering.
+    let x0 = (WIDTH - (3 * w + 4)) / 2;
     let mut frame = [0u8; FRAME_BYTES];
     let draw = |glyph: &Glyph, x: usize, y: usize, frame: &mut Frame| {
         for row in 0..glyph.h {
@@ -240,101 +250,25 @@ pub fn render_time(font: &Font, hour: u8, minute: u8, colon_on: bool, leading_ze
             draw(font.digit(d), x0 + dx, y0, &mut frame);
         }
     } else {
-        for (d, dx) in [
-            (hour / 10, 0),
-            (hour % 10, w + 1),
-            (minute / 10, 2 * w + 4),
-            (minute % 10, 3 * w + 5),
+        for (d, x) in [
+            (hour / 10, x1),
+            (hour % 10, x2),
+            (minute / 10, x3),
+            (minute % 10, x4),
         ] {
-            draw(font.digit(d), x0 + dx, y0, &mut frame);
+            draw(font.digit(d), x, y0, &mut frame);
         }
     }
     if colon_on {
         let colon = font.colon();
+        // The colon gets one blank column on each side.
         // Centering the trimmed colon in the digit cell puts its rows where they were in the
         // file only while its dots are symmetric in the cell; the stock fonts' are (rows 2 and
         // 6 of 9, 2 and 4 of 7, 1 and 3 of 5).
-        let cx = if short { x0 + w + 1 } else { x0 + 2 * w + 2 };
+        let cx = if short { x0 + w + 1 } else { x2 + w + 1 };
         draw(colon, cx, y0 + (h - colon.h) / 2, &mut frame);
     }
     frame
-}
-
-fn sub_blocks(gif: &[u8], p: &mut usize) -> Result<Vec<u8>, String> {
-    let mut data = Vec::new();
-    loop {
-        let len = *gif.get(*p).ok_or("truncated GIF")?;
-        *p += 1;
-        if len == 0 {
-            return Ok(data);
-        }
-        let end = *p + usize::from(len);
-        if end > gif.len() {
-            return Err("truncated GIF".into());
-        }
-        data.extend_from_slice(&gif[*p..end]);
-        *p = end;
-    }
-}
-
-fn decode_lzw(data: &[u8], min_code_size: u8, count: usize) -> Result<Vec<u8>, String> {
-    let clear = 1 << min_code_size;
-    let end = clear + 1;
-    let mut table: Vec<Vec<u8>> = vec![Vec::new(); 4096];
-    for (i, slot) in table.iter_mut().enumerate().take(clear) {
-        *slot = vec![i as u8];
-    }
-    let (mut size, mut next) = (min_code_size as usize + 1, end + 1);
-    let (mut out, mut prev, mut acc, mut bits) =
-        (Vec::with_capacity(count), None::<usize>, 0u32, 0usize);
-    let mut data = data.iter();
-    loop {
-        while bits < size {
-            let Some(&b) = data.next() else {
-                return Err("truncated LZW data".into());
-            };
-            acc |= u32::from(b) << bits;
-            bits += 8;
-        }
-        let code = (acc & ((1 << size) - 1)) as usize;
-        acc >>= size;
-        bits -= size;
-        if code == clear {
-            size = min_code_size as usize + 1;
-            next = end + 1;
-            prev = None;
-            continue;
-        }
-        if code == end {
-            break;
-        }
-        let entry = match prev {
-            Some(p) if code == next => {
-                let mut e = table[p].clone();
-                e.push(table[p][0]);
-                e
-            }
-            _ if code < next => table[code].clone(),
-            _ => return Err(format!("LZW code {code} out of range")),
-        };
-        if let Some(p) = prev
-            && next < 4096
-        {
-            table[next] = table[p].clone();
-            table[next].push(entry[0]);
-            next += 1;
-            if next == 1 << size && size < 12 {
-                size += 1;
-            }
-        }
-        out.extend_from_slice(&entry);
-        prev = Some(code);
-        if out.len() >= count {
-            break;
-        }
-    }
-    out.truncate(count);
-    Ok(out)
 }
 
 /// Builds a synthetic font for other modules' tests: `font_gif` and its helpers stay private
@@ -347,60 +281,9 @@ pub(crate) fn test_font(w: usize, h: usize) -> Font {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gif::test::lzw;
 
     const PAL: [[u8; 3]; 3] = [[14, 14, 14], [255, 255, 255], [100, 100, 100]];
-
-    /// Greedy GIF LZW encoder: a prefix+byte table, a growing code size, LSB-first bits and no
-    /// sub-blocks (gif() wraps the result into sub-blocks).
-    fn lzw(pixels: &[u8], min_code_size: u8) -> Vec<u8> {
-        let clear = 1u16 << min_code_size;
-        let end = clear + 1;
-        let mut table: std::collections::HashMap<(u16, u8), u16> = std::collections::HashMap::new();
-        let mut next = end + 1;
-        let mut size = usize::from(min_code_size) + 1;
-        let mut out = Vec::new();
-        let (mut acc, mut bits) = (0u32, 0usize);
-        fn push_code(out: &mut Vec<u8>, acc: &mut u32, bits: &mut usize, size: usize, code: u16) {
-            *acc |= u32::from(code) << *bits;
-            *bits += size;
-            while *bits >= 8 {
-                out.push((*acc & 0xFF) as u8);
-                *acc >>= 8;
-                *bits -= 8;
-            }
-        }
-        push_code(&mut out, &mut acc, &mut bits, size, clear);
-        let mut prefix: Option<u16> = None;
-        for &b in pixels {
-            match prefix {
-                None => prefix = Some(u16::from(b)),
-                Some(p) => {
-                    if let Some(&code) = table.get(&(p, b)) {
-                        prefix = Some(code);
-                    } else {
-                        push_code(&mut out, &mut acc, &mut bits, size, p);
-                        if next < 4096 {
-                            table.insert((p, b), next);
-                            next += 1;
-                            // The GIF encoder grows the code size one code later than the decoder.
-                            if next > (1 << size) as u16 && size < 12 {
-                                size += 1;
-                            }
-                        }
-                        prefix = Some(u16::from(b));
-                    }
-                }
-            }
-        }
-        if let Some(p) = prefix {
-            push_code(&mut out, &mut acc, &mut bits, size, p);
-        }
-        push_code(&mut out, &mut acc, &mut bits, size, end);
-        if bits > 0 {
-            out.push((acc & 0xFF) as u8);
-        }
-        out
-    }
 
     /// Build a GIF89a file with a 5x9 logical screen, the palette padded to a power of two, a
     /// NETSCAPE2.0 loop extension and, per frame, a GCE (disposal 2, `transparent`) and a
@@ -628,16 +511,6 @@ mod tests {
             "LZW code 7 out of range"
         );
         assert_eq!(decode_lzw(&[], 2, 4).unwrap_err(), "truncated LZW data");
-    }
-
-    #[test]
-    fn decode_lzw_grows_the_code_width() {
-        // 300 identical pixels: the greedy encoder leaves the 3- and 4-bit codes behind.
-        let pixels = vec![1u8; 300];
-        assert_eq!(
-            decode_lzw(&lzw(&pixels, 2), 2, pixels.len()).unwrap(),
-            pixels
-        );
     }
 
     #[test]

@@ -752,13 +752,15 @@ impl Server {
             }
             (msg::LIST_SERVICES, w)
         };
-        // pulsar-max patch: the clock_show_* actions stay unlisted until their stage.
-        if self.cfg.has_clock && !self.cfg.clock_core_only {
-            out.push(action(
-                "clock_show_text",
-                key::ACTION_CLOCK_TEXT,
-                &[("text", SERVICE_ARG_STRING), ("seconds", SERVICE_ARG_INT)],
-            ));
+        // pulsar-max patch: the clock_show_text action stays unlisted until its stage.
+        if self.cfg.has_clock {
+            if !self.cfg.clock_core_only {
+                out.push(action(
+                    "clock_show_text",
+                    key::ACTION_CLOCK_TEXT,
+                    &[("text", SERVICE_ARG_STRING), ("seconds", SERVICE_ARG_INT)],
+                ));
+            }
             out.push(action(
                 "clock_show_face",
                 key::ACTION_CLOCK_FACE,
