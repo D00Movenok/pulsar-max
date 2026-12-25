@@ -279,6 +279,10 @@ const HUNT_EVERY_MS: i64 = 5_000;
 /// against its blank); spinning through further windows costs a quarter of a core.
 const HUNT_PATIENCE_MS: i64 = 6_100;
 const GRID_STALE_MS: i64 = 5_000;
+/// Our picture changing less than this long after its previous change is a film; a step of the
+/// rest picture comes later — the minute, the colon's blink every 500 ms — and a still face
+/// cannot show a tick, so it does not age the grid. The stock's longest repeated frame is 200 ms.
+const STILL_MS: i64 = 400;
 const FOREIGN_DRAW_MS: i64 = crate::ring::VOLUME_MS as i64;
 /// Without fresh frames (a capture stall) io.sdk's clock may come back instead of a frozen frame.
 const GUARD_FRESH_MS: i64 = 200;
@@ -303,6 +307,11 @@ pub struct ScreenOwner {
     hunt_until_ms: i64,
     yield_until_ms: i64,
     fed_ms: Option<i64>,
+    /// When the still stretch began (`None` — the picture moves): the rest picture or its steps.
+    /// A still face cannot show a tick, so while it lasts the grid does not age.
+    still_since_ms: Option<i64>,
+    /// When our picture last changed: a change less than `STILL_MS` after it is a film.
+    changed_ms: Option<i64>,
     /// The idle picture: while it is set, music ends into it and the screen stays ours.
     idle: Option<Frame>,
 }
@@ -498,21 +507,62 @@ impl ScreenOwner {
         self.hunt(self.yield_until_ms, RETURN_HUNT_MS);
     }
 
+    /// A remembered grid is trusted, however long ago it was confirmed: io.sdk keeps one tick
+    /// grid while it lives, and still faces cannot show a tick to age it; without a grid the
+    /// clock is hunted for a whole period.
+    fn trust_or_hunt(&mut self, now_ms: i64) {
+        if self.tick_ms.is_some() {
+            self.grid_confirmed_ms = now_ms;
+        } else {
+            self.hunt(now_ms, HUNT_MS);
+        }
+    }
+
     pub fn frame(&mut self, now_ms: i64, current: &Frame, next: &Frame) -> Option<Frame> {
         if !self.showing {
             return None;
         }
-        // The first frame of a show: io.sdk keeps one tick grid while it lives, so a grid
-        // remembered from an earlier show is trusted, however long ago it was; without one the
-        // clock is hunted for a whole period. Only then can the stale rule drop the grid.
-        if self.ours.is_none() {
-            if self.tick_ms.is_some() {
-                self.grid_confirmed_ms = now_ms;
-            } else {
-                self.hunt(now_ms, HUNT_MS);
+        match self.ours {
+            None => {
+                // The first frame of a show: io.sdk keeps one tick grid while it lives, so a grid
+                // remembered from an earlier show is trusted, however long ago it was; without
+                // one the clock is hunted for a whole period.
+                self.trust_or_hunt(now_ms);
+                self.forget_stale_grid(now_ms);
+                self.changed_ms = Some(now_ms);
+                self.still_since_ms = None;
+            }
+            Some(ours) => {
+                // A foreign frame io.sdk drew over ours and no window caught is not our picture
+                // moving, unless it is the very picture we feed — the minute io.sdk wrote first.
+                let foreign = self.seen.is_some_and(|s| s != *current) && *current != *next;
+                let changes = *next != ours;
+                // Our picture moving: a change less than STILL_MS after the previous one. A step
+                // of the rest picture — the minute, the colon's blink — comes later and is not
+                // movement. A film frame wins over a foreign frame in memory: a tick inside the
+                // film's first frames must not cost the kept grid.
+                let moving = changes && self.changed_ms.is_some_and(|c| now_ms - c < STILL_MS);
+                if moving {
+                    // After a still stretch this long the feeds were a still face, not a film's
+                    // repeated frame, and the trust runs once more; a moving picture ages the grid.
+                    let moves_again = self.still_since_ms.is_some_and(|s| now_ms - s >= STILL_MS);
+                    self.still_since_ms = None;
+                    if moves_again {
+                        self.trust_or_hunt(now_ms);
+                    }
+                    self.forget_stale_grid(now_ms);
+                } else if foreign {
+                    self.forget_stale_grid(now_ms);
+                } else {
+                    // Still: the rest picture, one of its steps, or the change that begins a
+                    // film — a tick io.sdk wrote over a still face rewrote the very bytes we show.
+                    self.still_since_ms.get_or_insert(now_ms);
+                }
+                if changes {
+                    self.changed_ms = Some(now_ms);
+                }
             }
         }
-        self.forget_stale_grid(now_ms);
         let since = self.fed_ms.replace(now_ms).unwrap_or(now_ms);
         if self.seen.is_some_and(|s| s != *current) {
             let clock = self.clock == Some(*current);
@@ -1019,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn after_an_animation_the_grid_and_the_return_are_watched_until_the_grid_goes_stale() {
+    fn after_an_animation_the_return_is_watched_then_still_feeds_keep_the_grid() {
         let mut s = with_rhythm();
         s.frame(2_380, &frame(5), &frame(5));
         assert_eq!(
@@ -1056,9 +1106,16 @@ mod tests {
         assert_eq!(s.watch(8_400), Some(8_985..9_025));
         s.frame(8_401, &frame(7), &frame(7));
         assert_eq!(
-            s.watch(8_401),
-            Some(8_401..9_426),
-            "five seconds without a tick after the animation's yield"
+            s.tick_ms,
+            Some(2_000),
+            "a still picture does not age the grid away: the tick is remembered"
+        );
+        s.frame(9_000, &frame(7), &frame(8));
+        s.frame(9_020, &frame(8), &frame(9));
+        assert_eq!(
+            s.watch(9_020),
+            Some(8_985..9_025),
+            "the picture moves again: the remembered grid is trusted, no hunt"
         );
         assert_eq!(s.stop(9_500), Some(frame(3)));
     }
@@ -1305,20 +1362,48 @@ mod tests {
             assert_eq!(s.frame(at, &frame(3), &frame(7)), Some(frame(7)), "{at}");
             assert_eq!(s.watch(at), Some(at + 485..at + 525), "{at}");
         }
-        draw(&mut s, 6_520, 7_001);
-        assert_eq!(s.tick_ms, Some(2_000));
-        s.frame(7_040, &frame(7), &frame(7));
-        assert_eq!(s.tick_ms, None);
-        assert_eq!(s.watch(7_040), Some(7_040..8_065));
-        draw(&mut s, 7_080, 7_500);
-        assert_eq!(s.guard(7_500, &frame(3)), Some(frame(7)));
-        assert_eq!(s.tick_ms, Some(7_500));
-        assert_eq!(s.watch(7_500), Some(8_485..8_525));
+        // The clock restarts off the grid while the picture moves: seen == current (no foreign
+        // frame), next changes — the second moving feed trusts the remembered grid, then
+        // GRID_STALE_MS of moving feeds without a catch drops it, and the off-grid clock is
+        // learned afresh.
+        let mut n = 8;
+        for t in (6_520..11_800).step_by(100) {
+            s.frame(t, &frame(n - 1), &frame(n));
+            n += 1;
+        }
+        assert_eq!(
+            s.tick_ms, None,
+            "GRID_STALE_MS of moving feeds without a catch"
+        );
+        assert_eq!(s.watch(11_720), Some(11_720..12_745), "hunted again");
+        let ours = frame(n - 1);
+        let fed = frame(n);
+        s.frame(11_760, &ours, &fed);
+        assert_eq!(s.guard(11_770, &frame(3)), Some(fed), "learned afresh");
+        assert_eq!(s.tick_ms, Some(11_770));
+        assert_eq!(s.watch(11_770), Some(12_755..12_795));
 
         let mut g = with_rhythm();
-        draw(&mut g, 2_020, 7_001);
-        assert_eq!(g.guard(7_010, &frame(3)), Some(frame(7)));
-        assert_eq!(g.tick_ms, Some(7_010), "a stale grid is learned afresh");
+        // The picture moves for the stale limit with no catch on the grid — the first moving
+        // feed trusts the remembered grid, then it ages: the grid is dropped, and the off-grid
+        // clock is learned afresh from its next tick.
+        let mut n = 10;
+        for t in (2_270..7_500).step_by(100) {
+            let prev = if t == 2_270 { frame(5) } else { frame(n) };
+            n += 1;
+            g.frame(t, &prev, &frame(n));
+        }
+        assert_eq!(
+            g.tick_ms, None,
+            "GRID_STALE_MS of a moving picture without a catch"
+        );
+        g.frame(7_690, &frame(n), &frame(n + 1));
+        assert_eq!(
+            g.guard(7_710, &frame(3)),
+            Some(frame(n + 1)),
+            "learned afresh"
+        );
+        assert_eq!(g.tick_ms, Some(7_710), "a stale grid is learned afresh");
     }
 
     #[test]
@@ -1615,8 +1700,8 @@ mod tests {
         assert_eq!(p.guard(62_000, &frame(1)), Some(frame(5)));
         assert_eq!(p.tick_ms, Some(62_000), "still on the grid");
 
-        // A tick missed on the remembered grid: after GRID_STALE_MS from the trusted first frame
-        // the grid is forgotten and the clock is hunted again.
+        // A tick missed on the remembered grid while the picture moves: after GRID_STALE_MS of
+        // moving feeds without a catch the grid is forgotten and the clock is hunted again.
         let mut k = ScreenOwner::default();
         k.start(&frame(1));
         k.frame(0, &frame(1), &frame(5));
@@ -1624,11 +1709,178 @@ mod tests {
         assert_eq!(k.guard(1_000, &frame(1)), Some(frame(5)));
         k.stop(1_100);
         k.start(&frame(1));
-        k.frame(1_900, &frame(5), &frame(5));
+        k.frame(1_900, &frame(5), &frame(6));
         assert_eq!(k.tick_ms, Some(1_000));
-        k.frame(6_910, &frame(5), &frame(5));
-        assert_eq!(k.tick_ms, None, "GRID_STALE_MS passed without a catch");
+        // The picture moves: seen == current (no foreign frame), next changes (not still) —
+        // only the stale rule ages the grid.
+        let mut n = 7;
+        for t in (2_000..6_910).step_by(100) {
+            k.frame(t, &frame(n - 1), &frame(n));
+            n += 1;
+        }
+        k.frame(6_910, &frame(n - 1), &frame(n));
+        assert_eq!(
+            k.tick_ms, None,
+            "GRID_STALE_MS of moving feeds without a catch"
+        );
         assert_eq!(k.watch(6_910), Some(6_910..7_935), "hunted again");
+    }
+
+    #[test]
+    fn a_still_picture_does_not_age_the_grid_and_a_film_trusts_it() {
+        let mut s = ScreenOwner::default();
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(5));
+        s.frame(990, &frame(5), &frame(5));
+        assert_eq!(s.guard(1_000, &frame(1)), Some(frame(5)));
+        for t in (1_100..60_000).step_by(100) {
+            s.frame(t, &frame(5), &frame(5));
+        }
+        assert_eq!(
+            s.tick_ms,
+            Some(1_000),
+            "a minute of still feeds keeps the grid"
+        );
+        // The new minute, written by io.sdk before our feed: it is the picture we feed, not a
+        // foreign frame, and the kept grid survives it.
+        s.frame(60_000, &frame(6), &frame(6));
+        assert_eq!(s.tick_ms, Some(1_000), "the minute io.sdk wrote first");
+        assert_eq!(s.watch(60_000), None, "still: no window, no hunt");
+        for t in (60_100..61_900).step_by(100) {
+            s.frame(t, &frame(6), &frame(6));
+        }
+        s.frame(62_000, &frame(6), &frame(7));
+        s.frame(62_020, &frame(7), &frame(8));
+        assert_eq!(
+            s.watch(62_020),
+            Some(61_985..62_025),
+            "the film starts on the remembered grid: a window, no hunt"
+        );
+        s.frame(62_990, &frame(8), &frame(9));
+        assert_eq!(s.guard(63_000, &frame(1)), Some(frame(9)));
+        assert_eq!(s.tick_ms, Some(63_000), "the catch confirms it");
+    }
+
+    #[test]
+    fn a_tick_inside_a_films_first_frame_does_not_cost_the_grid() {
+        let mut s = ScreenOwner::default();
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(5));
+        s.frame(990, &frame(5), &frame(5));
+        assert_eq!(s.guard(1_000, &frame(1)), Some(frame(5)));
+        for t in (1_100..61_900).step_by(100) {
+            s.frame(t, &frame(5), &frame(5));
+        }
+        // The film's first frame is a step; io.sdk's tick lands before the second one, so that
+        // feed sees io.sdk's clock in memory — still the film's frame, and it is trusted.
+        s.frame(62_000, &frame(5), &frame(6));
+        s.frame(62_020, &frame(1), &frame(7));
+        assert_eq!(s.tick_ms, Some(1_000), "the kept grid is not dropped");
+        assert_eq!(s.watch(62_020), Some(61_985..62_025), "trusted, no hunt");
+    }
+
+    #[test]
+    fn a_film_over_a_still_picture_drops_a_wrong_grid_and_hunts() {
+        let mut s = ScreenOwner::default();
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(5));
+        s.frame(990, &frame(5), &frame(5));
+        assert_eq!(s.guard(1_000, &frame(1)), Some(frame(5)));
+        for t in (1_100..61_900).step_by(100) {
+            s.frame(t, &frame(5), &frame(5));
+        }
+        // The film moves; io.sdk's clock now ticks half a period off the remembered grid and is
+        // seen by the draw, not by a window.
+        let mut n = 5;
+        for t in (61_900..67_200).step_by(100) {
+            let current = if t % 1_000 == 500 { frame(1) } else { frame(n) };
+            n += 1;
+            s.frame(t, &current, &frame(n));
+        }
+        assert_eq!(
+            s.tick_ms, None,
+            "GRID_STALE_MS of a moving picture without a catch"
+        );
+        assert!(s.watch(67_100).is_some(), "hunted again");
+    }
+
+    #[test]
+    fn a_films_repeated_frame_is_not_a_still_picture() {
+        let mut s = ScreenOwner::default();
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(5));
+        s.frame(990, &frame(5), &frame(5));
+        assert_eq!(s.guard(1_000, &frame(1)), Some(frame(5)));
+        // A film: every frame changes; then 200 ms of the same frame — the stock's longest
+        // repeated frame — and the film goes on. That is no still face: the grid is not trusted
+        // afresh.
+        let mut last = frame(5);
+        for t in (1_100..1_900).step_by(20) {
+            let next = if last == frame(6) { frame(7) } else { frame(6) };
+            s.frame(t, &last, &next);
+            last = next;
+        }
+        for t in (1_900..2_100).step_by(20) {
+            s.frame(t, &last, &last);
+        }
+        let next = if last == frame(6) { frame(7) } else { frame(6) };
+        s.frame(2_100, &last, &next);
+        assert_eq!(
+            s.grid_confirmed_ms, 1_000,
+            "no new trust from a film's repeated frame"
+        );
+        assert_eq!(s.watch(2_100), Some(2_985..3_025), "and no hunt");
+    }
+
+    #[test]
+    fn the_colons_blink_and_the_minute_step_are_a_still_face() {
+        let mut s = ScreenOwner::default();
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(5));
+        s.frame(990, &frame(5), &frame(5));
+        assert_eq!(s.guard(1_000, &frame(1)), Some(frame(5)));
+        // The clock face with its colon blinking: our picture changes every 500 ms.
+        let mut last = frame(5);
+        for step in 0..119 {
+            let next = if step % 2 == 0 { frame(6) } else { frame(5) };
+            s.frame(1_100 + step * 500, &last, &next);
+            last = next;
+        }
+        s.frame(60_800, &last, &frame(9));
+        assert_eq!(s.tick_ms, Some(1_000), "a minute of it keeps the grid");
+        assert_eq!(
+            s.watch(60_800),
+            None,
+            "and neither the blink nor the minute step hunts"
+        );
+        s.frame(61_200, &frame(9), &frame(10));
+        s.frame(61_220, &frame(10), &frame(11));
+        assert_eq!(
+            s.watch(61_220),
+            Some(61_985..62_025),
+            "a film is trusted at once"
+        );
+    }
+
+    #[test]
+    fn a_tick_seen_over_a_still_picture_ages_the_grid() {
+        let mut s = ScreenOwner::default();
+        s.start(&frame(1));
+        s.frame(0, &frame(1), &frame(5));
+        s.frame(990, &frame(5), &frame(5));
+        assert_eq!(s.guard(1_000, &frame(1)), Some(frame(5)));
+        // io.sdk's clock restarts half a period off and no window catches it: between the ticks
+        // the picture stands still, but each tick is seen by the draw — that is not our picture
+        // moving, and the grid ages as before.
+        for t in (1_100..6_600).step_by(100) {
+            let current = if t % 1_000 == 500 { frame(3) } else { frame(5) };
+            s.frame(t, &current, &frame(5));
+        }
+        assert_eq!(
+            s.tick_ms, None,
+            "GRID_STALE_MS of ticks seen and not caught"
+        );
+        assert!(s.watch(6_500).is_some(), "hunted again");
     }
 
     #[test]
