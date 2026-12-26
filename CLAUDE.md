@@ -210,8 +210,29 @@ and restore it as above.
     `Stock` the daemon takes the screen for it as for a voice film and hands it back after, `Off`
     counts in the dark. The timers mirror HA's connection: a client disconnect drops them, and HA does
     not resend running timers — after a restart of either side the countdown is missing until the next
-    timer event (the bell still rings at the end). The API copy announces the clock with `has_clock:
-    true` and the patch flag `clock_core_only: true`.
+    timer event (the bell still rings at the end). Two layers of its own the daemon takes the screen for
+    stand above the voice films (the timer bell over the number): the Sendspin pairing code — a still
+    top layer, shown whatever the face, `Stock` and `Off` included (six digits always as «123» over «456»
+    in the Middle raster, `----` while no code; a shown code stays until the library withdraws it — the
+    pairing window moves the dashes only) — and the answer's numbers while «Clock spoken numbers» is on
+    (each for 3 s, the raster of the last chosen clock size; none in `Off`; each number carries the
+    unit the text gives it — «3.6°C», «88%», «9.25 км/ч»). The numbers follow the speech: the
+    helper's `duration`/`position` lines carry the play id (`PlayerEvent::{Duration, Position}` →
+    `Dialog::{on_speech_playing, on_speech_duration, on_speech_position}`), a number's moment is
+     its share of the text's weight (`speech_numbers::from_text_at`). Home Assistant streams
+     `tts_proxy` without `Content-Length` and its MP3 has no Xing header, so `MediaPlayer` tells
+     no length: the helper then downloads the track and counts MP3 frames (`Mp3Length`); a
+     measured length still counts after the fallback engaged while it showed nothing, and a text
+     that reaches the fallback clock waits one more second for it (`waits_for_length`) — a
+     streamed answer's text comes after its audio began. Without a length `Timer::SpeechClock`
+     falls back to three seconds each; the number rolls
+    (`max_core::roll`): its strips enter from the right by the stock's easing and leave to the
+    left on a change (`speech_number("")` rolls out, `speech_number_gone()` drops at once), and
+    the screen thread sequences entry, rest and exit, resolving a finished exit at the top of
+    `keep()` before any layer picks the frame. The API copy announces the
+    clock with `has_clock: true` and the patch flag `clock_core_only: true`; the «Clock spoken
+    numbers» switch is announced under the flag too, and the daemon publishes its state and stores
+    the key `clock_spoken_numbers` in `settings.conf`.
 - **Identity.** ESPHome name `yandex-max-` + last 6 hex digits of the `wlan0` MAC (same scheme
   as pulsar); the platform is checked via `ro.yndx.quasar.platform`, since the devicetree has no
   `yandex,*` compatible.

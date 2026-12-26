@@ -2,6 +2,8 @@ import java.io.IOException;
 import java.io.Writer;
 import java.util.Arrays;
 import java.util.concurrent.Callable;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 
 /**
@@ -22,6 +24,14 @@ final class PlayerCore {
         void setGain(float gain);
 
         void release();
+
+        /**
+         * The track's length and where its playback is, in milliseconds; -1 when unknown; may
+         * throw IllegalStateException.
+         */
+        int durationMs();
+
+        int positionMs();
     }
 
     interface Listener {
@@ -40,9 +50,18 @@ final class PlayerCore {
         void set(int index);
     }
 
+    /** Downloads a track's bytes to measure its length; called off the main thread. */
+    interface Fetcher {
+        /** The bytes, or null when the track cannot be fetched whole. */
+        byte[] fetch(String url) throws IOException;
+    }
+
     private final Writer out;
     private final Consumer<String> log;
     private final Runnable exit;
+    private final Fetcher fetcher;
+    private final Executor worker;
+    private final Executor main;
     private final Channel music;
     private final Channel announce;
     private Volume volume;
@@ -50,10 +69,14 @@ final class PlayerCore {
     private int reportedVolume = -1;
 
     /** {@code exit} ends the process and does not return. */
-    PlayerCore(Writer out, Consumer<String> log, Runnable exit, Backend music, Backend announce) {
+    PlayerCore(Writer out, Consumer<String> log, Runnable exit, Backend music, Backend announce,
+            Fetcher fetcher, Executor worker, Executor main) {
         this.out = out;
         this.log = log;
         this.exit = exit;
+        this.fetcher = fetcher;
+        this.worker = worker;
+        this.main = main;
         this.music = new Channel("music", music);
         this.announce = new Channel("announce", announce);
     }
@@ -75,10 +98,15 @@ final class PlayerCore {
         reportVolume(false);
     }
 
-    /** False once volume is unavailable, so the caller can stop polling. */
+    /** False once volume is unavailable. */
     boolean pollVolume() {
         reportVolume(false);
         return volume != null;
+    }
+
+    void pollPosition() {
+        music.pollPosition();
+        announce.pollPosition();
     }
 
     void command(String line) {
@@ -181,6 +209,8 @@ final class PlayerCore {
         private String id;
         private String[] urls;
         private int next;
+        private int reportedPosition = -1;
+        private boolean lengthSent;
 
         Channel(String name, Backend backend) {
             this.name = name;
@@ -196,6 +226,8 @@ final class PlayerCore {
             urls = playUrls;
             next = 0;
             paused = false;
+            reportedPosition = -1;
+            lengthSent = false;
             playNext();
         }
 
@@ -243,6 +275,78 @@ final class PlayerCore {
             }
         }
 
+        void pollPosition() {
+            if (!state.equals("playing") || paused || track == null || !track.isPrepared) {
+                return;
+            }
+            int ms;
+            try {
+                ms = track.playback.positionMs();
+            } catch (RuntimeException e) {
+                log.accept(name + ": position: " + e);
+                return;
+            }
+            if (ms >= 0 && ms != reportedPosition) {
+                reportedPosition = ms;
+                emit("position\t" + name + "\t" + id + "\t" + ms);
+            }
+        }
+
+        private void reportDuration() {
+            int ms;
+            try {
+                ms = track.playback.durationMs();
+            } catch (RuntimeException e) {
+                log.accept(name + ": duration: " + e);
+                return;
+            }
+            if (ms > 0) {
+                lengthSent = true;
+                emit("duration\t" + name + "\t" + id + "\t" + ms);
+            } else {
+                measureLength(track);
+            }
+        }
+
+        // Android's player cannot learn this stream's length — no Content-Length, no Xing header —
+        // so the helper counts the frames itself.
+        private void measureLength(Track t) {
+            if (fetcher == null || t.url == null || !t.url.startsWith("http")) {
+                return;
+            }
+            try {
+                worker.execute(() -> main.execute(() -> gotLength(t, fetch(t.url))));
+            } catch (RejectedExecutionException e) {
+                // ignored: shutdown may refuse the task, the answer goes by the fallback
+            }
+        }
+
+        /** The bytes, or null when the fetch fails. */
+        private byte[] fetch(String url) {
+            try {
+                return fetcher.fetch(url);
+            } catch (IOException e) {
+                return null;
+            }
+        }
+
+        private void gotLength(Track t, byte[] bytes) {
+            if (track != t || id == null || lengthSent) {
+                return;
+            }
+            if (bytes == null) {
+                log.accept(name + ": length not measured: fetch failed");
+                return;
+            }
+            long ms = Mp3Length.of(bytes);
+            if (ms <= 0) {
+                log.accept(name + ": length not measured: not an MP3");
+                return;
+            }
+            lengthSent = true;
+            emit("duration\t" + name + "\t" + id + "\t" + ms);
+        }
+
         private void playNext() {
             release();
             if (next == urls.length) {
@@ -250,8 +354,9 @@ final class PlayerCore {
                 return;
             }
             Track t = new Track();
+            t.url = urls[next++];
             try {
-                t.playback = backend.prepare(urls[next++], gain, t);
+                t.playback = backend.prepare(t.url, gain, t);
             } catch (IOException | RuntimeException e) {
                 log.accept(name + ": " + e);
                 fail();
@@ -283,6 +388,7 @@ final class PlayerCore {
 
         private final class Track implements Listener {
             Playback playback;
+            String url;
             boolean isPrepared;
 
             @Override
@@ -291,6 +397,7 @@ final class PlayerCore {
                     return;
                 }
                 isPrepared = true;
+                reportDuration();
                 if (!paused) {
                     playback.start();
                     setState("playing");

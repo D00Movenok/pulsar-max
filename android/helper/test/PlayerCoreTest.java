@@ -44,6 +44,19 @@ final class PlayerCoreTest {
         t.add("shutdown when idle just exits", PlayerCoreTest::shutdownWhenIdle);
         t.add("closed stdout releases players and exits", PlayerCoreTest::closedStdoutReleasesAndExits);
         t.add("non-ascii id round trips", PlayerCoreTest::nonAsciiIdRoundTrips);
+        t.add("duration precedes playing when known", PlayerCoreTest::durationPrecedesPlayingWhenKnown);
+        t.add("unknown duration sends nothing", PlayerCoreTest::unknownDurationSendsNothing);
+        t.add("position is sent on each poll while playing", PlayerCoreTest::positionIsSentOnEachPollWhilePlaying);
+        t.add("position is not sent paused, idle or after done", PlayerCoreTest::positionIsNotSentPausedIdleOrAfterDone);
+        t.add("position error sends nothing", PlayerCoreTest::positionErrorSendsNothing);
+        t.add("position restarts with each play, duration while paused",
+                PlayerCoreTest::positionRestartsWithEachPlayAndDurationWhilePaused);
+        t.add("a measured length is sent for a stream the player cannot size",
+                PlayerCoreTest::aMeasuredLengthIsSentForAStreamThePlayerCannotSize);
+        t.add("a known length is not measured", PlayerCoreTest::aKnownLengthIsNotMeasured);
+        t.add("a non-http url is not measured", PlayerCoreTest::aNonHttpUrlIsNotMeasured);
+        t.add("a measurement of a superseded track is dropped", PlayerCoreTest::aMeasurementOfASupersededTrackIsDropped);
+        t.add("a failed measurement is logged once", PlayerCoreTest::aFailedMeasurementIsLoggedOnce);
         t.add("random sequences: one done per play", PlayerCoreTest::randomSequencesOneDonePerPlay);
     }
 
@@ -453,6 +466,182 @@ final class PlayerCoreTest {
         Tests.eq("music prepare http://h/трек.mp3 1.0", f.takeCalls().get(0));
     }
 
+    private static void durationPrecedesPlayingWhenKnown() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\ta1");
+        Tests.eq(Tests.lines("state\tannounce\tloading"), f.take());
+        f.announce.last().durationMs = 12345;
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("duration\tannounce\t3\t12345", "state\tannounce\tplaying"), f.take());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void unknownDurationSendsNothing() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\ta1");
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tloading", "state\tannounce\tplaying"), f.take());
+        f.announce.last().complete();
+        f.send("play\t4\tannounce\ta2");
+        Tests.eq(Tests.lines("done\t3\t1", "state\tannounce\tidle", "state\tannounce\tloading"), f.take());
+        f.announce.last().failQuery = new IllegalStateException("denied");
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tplaying"), f.take());
+        Tests.eq(Tests.lines("announce: duration: java.lang.IllegalStateException: denied"), f.log);
+    }
+
+    private static void positionIsSentOnEachPollWhilePlaying() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\ta1");
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tloading", "state\tannounce\tplaying"), f.take());
+        FakePlayback p = f.announce.last();
+        int lastSent = -1;
+        List<String> want = new ArrayList<>();
+        for (int position : new int[] {0, 250, 250, 500}) {
+            p.positionMs = position;
+            f.core.pollPosition();
+            if (position != lastSent) {
+                lastSent = position;
+                want.add("position\tannounce\t3\t" + position);
+            }
+        }
+        Tests.eq(Tests.lines("position\tannounce\t3\t0", "position\tannounce\t3\t250",
+                "position\tannounce\t3\t500"), want);
+        Tests.eq(want, f.take());
+    }
+
+    private static void positionIsNotSentPausedIdleOrAfterDone() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tmusic\tm1");
+        f.music.last().positionMs = 500;
+        f.music.last().prepare();
+        f.take();
+        f.send("pause\tmusic");
+        Tests.eq(Tests.lines("state\tmusic\tpaused"), f.take());
+        f.core.pollPosition();
+        Tests.eq(NONE, f.take());
+        f.send("stop\tmusic");
+        f.take();
+        f.core.pollPosition();
+        Tests.eq(NONE, f.take());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void positionErrorSendsNothing() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\ta1");
+        f.announce.last().prepare();
+        f.take();
+        f.announce.last().failQuery = new IllegalStateException("dead");
+        f.core.pollPosition();
+        Tests.eq(NONE, f.take());
+        Tests.eq(Tests.lines("announce: position: java.lang.IllegalStateException: dead"), f.log);
+    }
+
+    private static void positionRestartsWithEachPlayAndDurationWhilePaused() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\ta1");
+        FakePlayback a = f.announce.last();
+        a.positionMs = 500;
+        a.prepare();
+        f.take();
+        f.core.pollPosition();
+        Tests.eq(Tests.lines("position\tannounce\t3\t500"), f.take());
+        a.complete();
+        f.send("play\t4\tannounce\ta2");
+        Tests.eq(Tests.lines("done\t3\t1", "state\tannounce\tidle", "state\tannounce\tloading"), f.take());
+        f.send("pause\tannounce");
+        Tests.eq(Tests.lines("state\tannounce\tpaused"), f.take());
+        FakePlayback b = f.announce.last();
+        b.positionMs = 500;
+        b.durationMs = 9000;
+        b.prepare();
+        Tests.eq(Tests.lines("duration\tannounce\t4\t9000"), f.take());
+        f.core.pollPosition();
+        Tests.eq(NONE, f.take());
+        f.send("resume\tannounce");
+        Tests.eq(Tests.lines("state\tannounce\tplaying"), f.take());
+        f.core.pollPosition();
+        Tests.eq(Tests.lines("position\tannounce\t4\t500"), f.take());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void aMeasuredLengthIsSentForAStreamThePlayerCannotSize() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\thttp://h/a.mp3");
+        Tests.eq(0, f.pendingTasks());
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tloading", "state\tannounce\tplaying"), f.take());
+        Tests.eq(1, f.pendingTasks());
+        f.fetcher.answers.add(Mp3LengthTest.frames48k(3));
+        f.runWorkerTasks();
+        Tests.eq(Tests.lines("duration\tannounce\t3\t72"), f.take());
+        f.announce.last().positionMs = 250;
+        f.core.pollPosition();
+        Tests.eq(Tests.lines("position\tannounce\t3\t250"), f.take());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void aKnownLengthIsNotMeasured() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\thttp://h/a.mp3");
+        f.announce.last().durationMs = 12345;
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tloading", "duration\tannounce\t3\t12345", "state\tannounce\tplaying"), f.take());
+        Tests.eq(0, f.pendingTasks());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void aNonHttpUrlIsNotMeasured() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\tfile:///tmp/x.mp3");
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tloading", "state\tannounce\tplaying"), f.take());
+        Tests.eq(0, f.pendingTasks());
+        Tests.eq(NONE, f.take());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void aMeasurementOfASupersededTrackIsDropped() {
+        Fixture f = Fixture.started();
+        f.send("play\t5\tannounce\thttp://h/a.mp3");
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tloading", "state\tannounce\tplaying"), f.take());
+        Tests.eq(1, f.pendingTasks());
+        f.send("stop\tannounce");
+        Tests.eq(Tests.lines("done\t5\t0", "state\tannounce\tidle"), f.take());
+        f.fetcher.answers.add(Mp3LengthTest.frames48k(3));
+        f.runWorkerTasks();
+        Tests.eq(NONE, f.take());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void aFailedMeasurementIsLoggedOnce() {
+        Fixture f = Fixture.started();
+        f.send("play\t6\tannounce\thttp://h/a.mp3");
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tloading", "state\tannounce\tplaying"), f.take());
+        f.fetcher.answers.add(new IOException("denied"));
+        f.runWorkerTasks();
+        Tests.eq(Tests.lines("announce: length not measured: fetch failed"), f.log);
+        f.log.clear();
+        f.send("play\t7\tannounce\thttp://h/b.mp3");
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("done\t6\t0", "state\tannounce\tloading", "state\tannounce\tplaying"), f.take());
+        f.fetcher.answers.add(Mp3LengthTest.wav());
+        f.runWorkerTasks();
+        Tests.eq(Tests.lines("announce: length not measured: not an MP3"), f.log);
+        f.log.clear();
+        f.announce.last().positionMs = 100;
+        f.core.pollPosition();
+        Tests.eq(Tests.lines("position\tannounce\t7\t100"), f.take());
+        f.runWorkerTasks();
+        Tests.eq(NONE, f.take());
+        Tests.eq(NONE, f.log);
+        Tests.eq(0, f.pendingTasks());
+    }
+
     /**
      * Random commands and callbacks against a fake that rejects MediaPlayer calls in a wrong state;
      * checks the protocol invariants after every step and after shutdown.
@@ -622,7 +811,10 @@ final class PlayerCoreTest {
         final FakeBackend music = new FakeBackend("music", calls);
         final FakeBackend announce = new FakeBackend("announce", calls);
         final FakeVolume volume = new FakeVolume();
-        final PlayerCore core = new PlayerCore(out, log::add, this::exit, music, announce);
+        final FakeFetcher fetcher = new FakeFetcher();
+        final List<Runnable> workerTasks = new ArrayList<>();
+        final PlayerCore core = new PlayerCore(out, log::add, this::exit, music, announce,
+                fetcher, workerTasks::add, Runnable::run);
         int exits;
 
         static Fixture started() {
@@ -646,9 +838,38 @@ final class PlayerCoreTest {
             return c;
         }
 
+        int pendingTasks() {
+            return workerTasks.size();
+        }
+
+        void runWorkerTasks() {
+            List<Runnable> tasks = new ArrayList<>(workerTasks);
+            workerTasks.clear();
+            for (Runnable task : tasks) {
+                task.run();
+            }
+        }
+
         private void exit() {
             exits++;
             throw new Exit();
+        }
+    }
+
+    /** A queued result per fetch: bytes, or an IOException to throw; null when the queue is empty. */
+    private static final class FakeFetcher implements PlayerCore.Fetcher {
+        final List<Object> answers = new ArrayList<>();
+
+        @Override
+        public byte[] fetch(String url) throws IOException {
+            if (answers.isEmpty()) {
+                return null;
+            }
+            Object answer = answers.remove(0);
+            if (answer instanceof IOException) {
+                throw (IOException) answer;
+            }
+            return (byte[]) answer;
         }
     }
 
@@ -741,6 +962,9 @@ final class PlayerCoreTest {
         private final String url;
         private final PlayerCore.Listener listener;
         PState state = PState.PREPARING;
+        int durationMs = -1;
+        int positionMs = -1;
+        RuntimeException failQuery;
 
         FakePlayback(FakeBackend backend, String url, PlayerCore.Listener listener) {
             this.backend = backend;
@@ -773,6 +997,24 @@ final class PlayerCoreTest {
             require(state != PState.RELEASED, "release");
             state = PState.RELEASED;
             record("release");
+        }
+
+        @Override
+        public int durationMs() {
+            require(state == PState.PREPARED || state == PState.STARTED || state == PState.PAUSED, "duration");
+            if (failQuery != null) {
+                throw failQuery;
+            }
+            return durationMs;
+        }
+
+        @Override
+        public int positionMs() {
+            require(state == PState.PREPARED || state == PState.STARTED || state == PState.PAUSED, "position");
+            if (failQuery != null) {
+                throw failQuery;
+            }
+            return positionMs;
         }
 
         void prepare() {

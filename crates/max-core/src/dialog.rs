@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use crate::commands::{
     COMMAND_AFTER_WAKE_MS, MusicAction, VoiceCommand, command_allowed, stt_stop, stt_volume,
 };
+use crate::speech_numbers::{CLOCK_GRACE_MS, SpeechDisplay, clock_text};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Va {
@@ -62,6 +63,11 @@ pub enum Timer {
     /// pulsar's `UiAfterNotSubscribed`: the ring gets the real state back.
     ErrorShown,
     CommandWindow,
+    /// The hold of the shown number of the answer ran out.
+    SpeechNumber,
+    /// The answer's playback got no track length within the grace: the numbers fall back to
+    /// wall time.
+    SpeechClock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +116,11 @@ pub trait Effects {
     /// pulsar's ring holds `Error` for its own time and keeps it over a following `Idle`.
     fn show(&mut self, ui: Ui);
     fn music(&mut self, action: MusicAction);
+    /// The numbers layer of the answer being spoken; `""` takes it off.
+    fn speech_number(&mut self, text: &str);
+    /// The numbers layer goes off at once (a cancel); `speech_number("")` keeps the stock's
+    /// roll-out.
+    fn speech_number_gone(&mut self);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,7 +229,8 @@ enum Pending {
     Ring { cycle: u64 },
 }
 
-/// Port of pulsar's controller/voice.rs and controller/logic.rs (tag v0.6.1).
+/// Port of pulsar's controller/voice.rs and controller/logic.rs (tag v0.6.1; the answer's
+/// numbers and the quiet end of a run HA closes itself are from v0.9.0).
 pub struct Dialog {
     phase: Phase,
     followup_s: u32,
@@ -251,6 +263,17 @@ pub struct Dialog {
     command_window: bool,
     wake_dialog: bool,
     ring_stopped_in_dialog: bool,
+    /// The answer's numbers queue; it outlives its dialog until a new dialog or the switch
+    /// takes it off.
+    speech: SpeechDisplay,
+    /// The milliseconds the armed `Timer::SpeechNumber` was last asked for; a tick without it
+    /// is a cancelled timer firing and does nothing.
+    speech_armed_ms: Option<u32>,
+    /// The answer's URL and the last position the player reported in it: for the log line that
+    /// names a track which never told its length.
+    speech_track: Option<(String, u32)>,
+    spoken_numbers: bool,
+    hour12: bool,
 }
 
 impl Dialog {
@@ -283,13 +306,18 @@ impl Dialog {
             command_window: false,
             wake_dialog: false,
             ring_stopped_in_dialog: false,
+            speech: SpeechDisplay::default(),
+            speech_armed_ms: None,
+            speech_track: None,
+            spoken_numbers: false,
+            hour12: false,
         }
     }
 
     pub fn set_followup_duration(&mut self, seconds: u32, fx: &mut impl Effects) {
         self.followup_s = seconds.min(FOLLOWUP_DURATION_MAX_S);
         if self.followup_s == 0 && self.awaiting_followup_speech() {
-            self.end_interaction(fx);
+            self.end_interaction(self.speech.started(), fx);
         }
         self.update_ui(fx);
     }
@@ -297,7 +325,7 @@ impl Dialog {
     pub fn set_mic_enabled(&mut self, on: bool, fx: &mut impl Effects) {
         self.mic_enabled = on;
         if !on && self.phase == Phase::Listening {
-            self.end_interaction(fx);
+            self.end_interaction(false, fx);
         }
         self.update_ui(fx);
     }
@@ -308,6 +336,16 @@ impl Dialog {
         self.sounds.start = url;
     }
 
+    /// The «Clock spoken numbers» switch; the controller applies the clock format with it.
+    pub fn set_spoken_numbers(&mut self, on: bool, hour12: bool, fx: &mut impl Effects) {
+        // Only the on → off transition takes the queue off: off again has nothing to clear.
+        if self.spoken_numbers && !on {
+            self.clear_speech_display(fx);
+        }
+        self.spoken_numbers = on;
+        self.hour12 = hour12;
+    }
+
     pub fn button(&mut self, fx: &mut impl Effects) {
         if self.timer_ringing {
             self.stop_timer_ring(fx);
@@ -315,7 +353,7 @@ impl Dialog {
             self.cancel_dialog(fx);
         } else if self.phase == Phase::Speaking || self.announcing {
             self.interrupt_speech(fx);
-            self.end_interaction(fx);
+            self.end_interaction(false, fx);
         } else {
             self.start("", fx);
         }
@@ -385,7 +423,15 @@ impl Dialog {
                     self.play_tts(fx);
                 }
             }
-            Va::TtsStart => self.tts_report_owed = true,
+            Va::IntentEnd if self.spoken_numbers => {
+                self.speech_text(get("speech"), fx);
+            }
+            Va::TtsStart => {
+                self.tts_report_owed = true;
+                if self.spoken_numbers {
+                    self.speech_text(get("text"), fx);
+                }
+            }
             Va::TtsEnd => {
                 let url = get("url");
                 if !url.is_empty() {
@@ -409,7 +455,10 @@ impl Dialog {
             Va::RunEnd => {
                 self.stop_streaming(fx);
                 if !self.tts_played {
-                    self.end_interaction(fx);
+                    // A quiet end of a follow-up turn reads the queue on; an error on the ring
+                    // does not.
+                    let keep = self.followup.awaiting_speech && !self.error_shown;
+                    self.end_interaction(keep && self.speech.started(), fx);
                 }
             }
             _ => {}
@@ -447,7 +496,7 @@ impl Dialog {
             }
         }
         if matches!(self.phase, Phase::Listening | Phase::Processing) {
-            self.end_interaction(fx);
+            self.end_interaction(false, fx);
         }
         self.update_ui(fx);
     }
@@ -485,6 +534,21 @@ impl Dialog {
         match p {
             Pending::Tts { dialog } => {
                 if dialog == self.dialog && self.phase == Phase::Speaking {
+                    if let Some((url, at_ms)) = &self.speech_track
+                        && !self.speech.has_duration()
+                        && self.spoken_numbers
+                    {
+                        // The numbers fell back to wall time. Naming the track tells from the
+                        // log whether its player ever learns a length.
+                        log::info!("voice: answer ended at {at_ms} ms without a length: {url}");
+                    }
+                    fx.cancel(Timer::SpeechClock);
+                    if ok {
+                        // The track's end is the last position; the numbers still owed run on
+                        // by wall time.
+                        let change = self.speech.ended();
+                        self.show_speech_number(change, fx);
+                    }
                     self.tts_finished(ok, fx);
                 }
                 self.resume_ring(fx);
@@ -551,7 +615,7 @@ impl Dialog {
             }
             Timer::FollowupWait => {
                 if self.awaiting_followup_speech() {
-                    self.end_interaction(fx);
+                    self.end_interaction(self.speech.started(), fx);
                 }
             }
             Timer::RingTick => {
@@ -562,8 +626,71 @@ impl Dialog {
             Timer::RingTimeout => self.ring_expired = self.timer_ringing,
             Timer::ErrorShown => self.error_shown = false,
             Timer::CommandWindow => self.command_window = false,
+            Timer::SpeechNumber => {
+                if let Some(ms) = self.speech_armed_ms.take() {
+                    let change = self.speech.advance(ms);
+                    self.show_speech_number(change, fx);
+                }
+            }
+            Timer::SpeechClock => {
+                // The answer is still playing and got no length in time: wall time from now.
+                if self
+                    .pending
+                    .values()
+                    .any(|p| matches!(p, Pending::Tts { .. }))
+                {
+                    let change = self.speech.clock_lost();
+                    self.show_speech_number(change, fx);
+                }
+            }
         }
         self.update_ui(fx);
+    }
+
+    /// Playback of the answer began (`state announce playing`): its numbers' clock gets a
+    /// grace for the track's length to arrive.
+    pub fn on_speech_playing(&mut self, fx: &mut impl Effects) {
+        if self
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::Tts { .. }))
+            && !self.speech.has_duration()
+        {
+            fx.arm(Timer::SpeechClock, u64::from(CLOCK_GRACE_MS));
+        }
+    }
+
+    /// The player reported the answer track's length: the numbers' queue switches to the
+    /// track's clock and the grace timer dies.
+    pub fn on_speech_duration(&mut self, id: PlayId, ms: u32, fx: &mut impl Effects) {
+        if matches!(
+            self.pending.get(&id),
+            Some(Pending::Tts { dialog }) if *dialog == self.dialog
+        ) {
+            self.speech.duration(ms);
+            fx.cancel(Timer::SpeechClock);
+            log::info!("voice: answer track {ms} ms long");
+        }
+    }
+
+    /// The player's position in the answer track: the numbers' moments live on it.
+    pub fn on_speech_position(&mut self, id: PlayId, ms: u32, fx: &mut impl Effects) {
+        if matches!(
+            self.pending.get(&id),
+            Some(Pending::Tts { dialog }) if *dialog == self.dialog
+        ) {
+            log::debug!("voice: answer at {ms} ms");
+            if let Some(track) = &mut self.speech_track {
+                track.1 = ms;
+            }
+            let change = self.speech.position(ms);
+            if let Some(text) = &change {
+                log::info!("voice: number layer {text:?} at {ms} ms");
+                // Only a change re-arms: on the fallback clock a report without one would push
+                // the deadline ahead of every poll, and the number would never leave.
+                self.show_speech_number(change, fx);
+            }
+        }
     }
 
     /// A word of the command spotter. pulsar's arbitration paths are left out: there is no
@@ -588,7 +715,7 @@ impl Dialog {
             };
         }
         if after_wake {
-            self.end_interaction(fx);
+            self.end_interaction(false, fx);
         }
         match c {
             VoiceCommand::Stop => self.stop_word(in_dialog, fx),
@@ -636,7 +763,7 @@ impl Dialog {
             self.cancel_dialog(fx);
         } else if self.phase == Phase::Speaking {
             self.interrupt_speech(fx);
-            self.end_interaction(fx);
+            self.end_interaction(false, fx);
         } else if self.announcing {
             self.interrupt_speech(fx);
             self.update_duck(fx);
@@ -652,7 +779,7 @@ impl Dialog {
         if stt_stop(text) {
             self.stt_stop_word(fx);
         } else if let Some(volume) = stt_volume(text).filter(|_| self.mic_enabled) {
-            self.end_interaction(fx);
+            self.end_interaction(false, fx);
             fx.music(MusicAction::Level {
                 volume,
                 click: self.volume_click_allowed(),
@@ -666,7 +793,7 @@ impl Dialog {
     /// otherwise "стоп" mid-dialog. A ring stopped in this dialog keeps it from pausing music.
     fn stt_stop_word(&mut self, fx: &mut impl Effects) {
         if self.wake_dialog {
-            self.end_interaction(fx);
+            self.end_interaction(false, fx);
             if self.timer_ringing || !self.ring_stopped_in_dialog {
                 self.stop_word(false, fx);
             }
@@ -693,6 +820,9 @@ impl Dialog {
         if self.phase == Phase::Speaking || self.announcing {
             self.interrupt_speech(fx);
         }
+        // A new dialog drops the previous answer's numbers; a follow-up turn (tts_finished's
+        // own listen) keeps them.
+        self.clear_speech_display(fx);
         self.listen(phrase, earcon, fx);
         true
     }
@@ -756,6 +886,10 @@ impl Dialog {
                 dialog: self.dialog,
             },
         );
+        // Numbers show only while the answer sounds; the first one waits for the player's
+        // clock.
+        self.speech.start();
+        self.speech_track = Some((self.tts_url.clone(), 0));
     }
 
     fn tts_finished(&mut self, ok: bool, fx: &mut impl Effects) {
@@ -766,10 +900,12 @@ impl Dialog {
         // refused follow-up start ends the dialog instead of leaving it SPEAKING.
         if followup.should_continue(ok, self.followup_s, blocked) {
             self.listen("", false, fx);
+            // The numbers of the answer just ended stay up until the next answer's text.
+            self.speech.followup();
             self.followup = followup.next_turn();
             return;
         }
-        self.end_interaction(fx);
+        self.end_interaction(ok, fx);
     }
 
     // Not while an HA announcement is pending: its own AnnounceFinished ends HA's wait too, and
@@ -786,7 +922,7 @@ impl Dialog {
         fx.answer_finished(ok);
     }
 
-    fn end_interaction(&mut self, fx: &mut impl Effects) {
+    fn end_interaction(&mut self, keep_numbers: bool, fx: &mut impl Effects) {
         fx.cancel(Timer::FollowupWait);
         if (self.run.run_active || self.run.awaiting_run_start) && !self.stop_sent {
             fx.stop_run();
@@ -801,6 +937,10 @@ impl Dialog {
         self.tts_played = false;
         self.tts_url.clear();
         self.followup = Followup::default();
+        // The end of an answer (`ok`) lets its numbers hold out past the dialog.
+        if !keep_numbers {
+            self.clear_speech_display(fx);
+        }
         self.update_duck(fx);
         self.arm_watchdog(fx);
     }
@@ -808,7 +948,7 @@ impl Dialog {
     /// A dialog that failed without a pipeline run to end it.
     fn abort(&mut self, fx: &mut impl Effects) {
         self.show_error(fx);
-        self.end_interaction(fx);
+        self.end_interaction(false, fx);
         self.update_ui(fx);
     }
 
@@ -875,7 +1015,60 @@ impl Dialog {
     fn cancel_dialog(&mut self, fx: &mut impl Effects) {
         self.interrupt_speech(fx);
         self.play_closing_earcon(self.sounds.cancel.clone(), fx);
-        self.end_interaction(fx);
+        self.end_interaction(false, fx);
+    }
+
+    /// Takes the numbers layer off and stops the queue's timers.
+    fn clear_speech_display(&mut self, fx: &mut impl Effects) {
+        fx.cancel(Timer::SpeechNumber);
+        fx.cancel(Timer::SpeechClock);
+        self.speech_armed_ms = None;
+        if self.speech.clear().is_some() {
+            fx.speech_number_gone();
+        }
+    }
+
+    /// The answer's text arrived: stores the numbers, gives the clock one more grace when the
+    /// text found the queue on wall time (the length of a measured stream comes after its
+    /// text), and drops the stale timer when the text reset the queue.
+    fn speech_text(&mut self, text: &str, fx: &mut impl Effects) {
+        let started = self.speech.started();
+        self.speech.text(text);
+        if self.speech.waits_for_length() {
+            fx.arm(Timer::SpeechClock, u64::from(CLOCK_GRACE_MS));
+        }
+        if started && !self.speech.started() {
+            self.speech_armed_ms = None;
+            fx.cancel(Timer::SpeechNumber);
+        }
+    }
+
+    /// Shows the queue's decision (`""` takes the layer off) and re-arms its timer; a call
+    /// without a change leaves an armed timer that still fits, and on the track's clock cancels
+    /// the timer the positions have replaced.
+    fn show_speech_number(&mut self, change: Option<String>, fx: &mut impl Effects) {
+        let unchanged = change.is_none();
+        if let Some(text) = change {
+            if text.is_empty() {
+                fx.speech_number("");
+            } else {
+                fx.speech_number(&clock_text(text, self.hour12));
+            }
+        }
+        match self.speech.wake() {
+            // Nothing changed and the armed tick still carries this very wait: it stands. On
+            // wall time the position only moves when that tick fires, so arming it anew would
+            // count the time already waited once more.
+            Some(ms) if unchanged && self.speech_armed_ms == Some(ms) => {}
+            Some(ms) => {
+                self.speech_armed_ms = Some(ms);
+                fx.arm(Timer::SpeechNumber, u64::from(ms));
+            }
+            None => {
+                self.speech_armed_ms = None;
+                fx.cancel(Timer::SpeechNumber);
+            }
+        }
     }
 
     fn begin_announce(&mut self, fx: &mut impl Effects) -> u64 {
@@ -962,6 +1155,8 @@ mod tests {
         Duck(bool),
         Announcing(bool),
         Music(MusicAction),
+        SpeechNumber(String),
+        SpeechGone,
     }
 
     struct Fx {
@@ -1075,11 +1270,38 @@ mod tests {
                 })
                 .collect()
         }
+
+        fn numbers(&self) -> Vec<&str> {
+            self.calls
+                .iter()
+                .filter_map(|c| match c {
+                    Call::SpeechNumber(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn gone(&self) -> bool {
+            self.calls.iter().any(|c| matches!(c, Call::SpeechGone))
+        }
+
+        fn arm_count(&self, timer: Timer) -> usize {
+            self.calls
+                .iter()
+                .filter(|c| matches!(c, Call::Arm(t, _) if *t == timer))
+                .count()
+        }
     }
 
     impl Effects for Fx {
         fn voice_subscribed(&self) -> bool {
             self.subscribed
+        }
+        fn speech_number(&mut self, text: &str) {
+            self.calls.push(Call::SpeechNumber(text.to_owned()));
+        }
+        fn speech_number_gone(&mut self) {
+            self.calls.push(Call::SpeechGone);
         }
         fn start_run(&mut self, phrase: &str) -> u64 {
             self.runs += 1;
@@ -1199,6 +1421,31 @@ mod tests {
 
         fn timer(&mut self, t: Timer) {
             self.d.on_timer(t, &mut self.fx);
+        }
+
+        /// Playback of the answer began.
+        fn playing(&mut self) {
+            self.d.on_speech_playing(&mut self.fx);
+        }
+
+        fn clock(&mut self, id: PlayId, ms: u32) {
+            self.d.on_speech_duration(id, ms, &mut self.fx);
+        }
+
+        fn at(&mut self, id: PlayId, ms: u32) {
+            self.d.on_speech_position(id, ms, &mut self.fx);
+        }
+
+        /// Fires the numbers timer when the dialog remembers its value, and records nothing
+        /// otherwise.
+        fn wall(&mut self) {
+            if self.d.speech_armed_ms.is_some() {
+                self.d.on_timer(Timer::SpeechNumber, &mut self.fx);
+            }
+        }
+
+        fn grace(&mut self) {
+            self.d.on_timer(Timer::SpeechClock, &mut self.fx);
         }
 
         fn ha_timer(&mut self, ev: HaTimerEvent) {
@@ -3632,5 +3879,560 @@ mod tests {
         r.clear();
         r.stt("громкость 5");
         assert!(r.fx.calls.is_empty(), "the run ended with the mic");
+    }
+
+    impl Rig {
+        /// A request whose answer carries the given «speech» text; the answer plays.
+        fn say(&mut self, speech: &str, continue_conversation: bool) -> PlayId {
+            self.ev(Va::RunStart, &[("url", URL)]);
+            self.ev(Va::SttStart, &[]);
+            self.ev(Va::SttVadStart, &[]);
+            self.ev(Va::SttVadEnd, &[]);
+            self.ev(Va::SttEnd, &[]);
+            self.ev(Va::IntentStart, &[]);
+            let cont = if continue_conversation { "1" } else { "0" };
+            self.ev(
+                Va::IntentEnd,
+                &[("continue_conversation", cont), ("speech", speech)],
+            );
+            self.ev(Va::TtsStart, &[("text", speech)]);
+            self.ev(Va::TtsEnd, &[]);
+            assert_eq!(self.phase(), Phase::Speaking);
+            self.fx.last_play()
+        }
+
+        /// A follow-up turn, with the numbers of the answer that just ended on screen.
+        fn followup_with_numbers() -> Self {
+            let mut r = Self::new(5);
+            r.d.set_spoken_numbers(true, false, &mut r.fx);
+            assert!(r.start(""));
+            let tts = r.say("Сейчас 21 градус, завтра 25", true);
+            r.playing();
+            r.clock(tts, 2_000);
+            r.at(tts, 311);
+            r.done(tts, true);
+            assert_eq!(r.phase(), Phase::Listening);
+            assert_eq!(r.fx.numbers(), ["21°C"]);
+            r.ev(Va::RunStart, &[("url", URL)]);
+            r
+        }
+    }
+
+    #[test]
+    fn a_disabled_speech_numbers_switch_leaves_the_answer_text_alone() {
+        let mut r = Rig::new(5);
+        assert!(r.start(""));
+        let tts = r.say("Сейчас 21 градус, завтра 25", false);
+        r.timer(Timer::SpeechNumber);
+        assert!(r.fx.numbers().is_empty());
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        r.done(tts, true);
+    }
+
+    #[test]
+    fn a_number_waits_for_the_speech_to_reach_it() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("Сейчас 21 градус, завтра 25", false);
+        assert!(r.fx.numbers().is_empty(), "nothing before the clock");
+        r.playing();
+        assert_eq!(r.fx.armed(Timer::SpeechClock), Some(1000));
+        r.clock(tts, 10_000);
+        assert_eq!(
+            r.fx.armed(Timer::SpeechClock),
+            None,
+            "the length came in time"
+        );
+        r.at(tts, 1000);
+        assert!(r.fx.numbers().is_empty());
+        r.at(tts, 1600);
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+        r.at(tts, 4600);
+        assert_eq!(r.fx.numbers(), ["21°C", ""]);
+        r.at(tts, 7800);
+        assert_eq!(r.fx.numbers(), ["21°C", "", "25"]);
+        // The track ends at 10 s with «25» inside its hold: 800 ms remain, by wall time.
+        r.done(tts, true);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), Some(800));
+    }
+
+    #[test]
+    fn numbers_only_count_for_their_own_play() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("21", false);
+        r.playing();
+        r.clock(PlayId(99), 10_000);
+        r.at(PlayId(99), 9000);
+        assert!(r.fx.numbers().is_empty(), "another play's clock is ignored");
+        r.clock(tts, 10_000);
+        r.at(tts, 0);
+        assert_eq!(r.fx.numbers(), ["21"]);
+    }
+
+    #[test]
+    fn the_legacy_clock_of_the_dialog() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("5 6", false);
+        r.playing();
+        r.grace();
+        assert_eq!(r.fx.numbers(), ["5"]);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), Some(3000));
+        // Positions may flow on the fallback clock too (a streaming answer, no length): a
+        // report without a change must not push the deadline ahead of every poll.
+        r.at(tts, 250);
+        r.at(tts, 2500);
+        assert_eq!(r.fx.numbers(), ["5"]);
+        assert_eq!(r.fx.arm_count(Timer::SpeechNumber), 1);
+        r.wall();
+        assert_eq!(r.fx.numbers(), ["5", ""]);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), Some(0));
+        r.wall();
+        assert_eq!(r.fx.numbers(), ["5", "", "6"]);
+    }
+
+    #[test]
+    fn a_stray_tick_or_the_tracks_end_does_not_postpone_a_fallback_number() {
+        // On the fallback clock the position only moves when the numbers timer fires, so a call
+        // that changes nothing must leave that timer as it is: arming it anew would count the
+        // time already waited once more.
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("5 6", false);
+        r.playing();
+        r.grace();
+        assert_eq!(r.fx.numbers(), ["5"]);
+        assert_eq!(r.fx.arm_count(Timer::SpeechNumber), 1);
+        r.grace();
+        assert_eq!(r.fx.numbers(), ["5"], "a stray grace tick changes nothing");
+        r.done(tts, true);
+        assert_eq!(r.fx.numbers(), ["5"], "its hold has not run");
+        assert_eq!(
+            r.fx.arm_count(Timer::SpeechNumber),
+            1,
+            "the armed tick stands"
+        );
+        r.wall();
+        assert_eq!(r.fx.numbers(), ["5", ""]);
+        r.wall();
+        assert_eq!(r.fx.numbers(), ["5", "", "6"]);
+    }
+
+    #[test]
+    fn a_short_answer_never_meets_the_fallback_clock() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("21", false);
+        r.playing();
+        r.grace();
+        assert_eq!(r.fx.numbers(), ["21"]);
+        r.done(tts, true);
+        assert_eq!(r.fx.armed(Timer::SpeechClock), None);
+        r.grace();
+        assert_eq!(r.fx.numbers(), ["21"], "the clock is dead after the answer");
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), Some(3000));
+    }
+
+    #[test]
+    fn a_number_leaves_by_its_deadline_and_a_cancel_drops_it_at_once() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        r.say("21", false);
+        r.playing();
+        r.grace();
+        r.wall();
+        assert_eq!(r.fx.numbers(), ["21", ""], "the deadline rolls it out");
+        assert!(!r.fx.gone());
+        assert!(r.start(""));
+        r.say("5", false);
+        r.playing();
+        r.grace();
+        r.button();
+        assert!(r.fx.gone(), "a cancel takes it off at once");
+    }
+
+    #[test]
+    fn the_previous_number_leaves_as_the_new_answer_plays() {
+        let mut r = Rig::followup_with_numbers();
+        let tts = r.say("Хорошо", false);
+        r.playing();
+        r.clock(tts, 4_000);
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+        r.at(tts, 0);
+        assert_eq!(r.fx.numbers(), ["21°C", ""]);
+        r.done(tts, true);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        assert_eq!(r.phase(), Phase::Idle);
+    }
+
+    #[test]
+    fn the_previous_number_leaves_and_the_new_one_waits_for_its_moment() {
+        let mut r = Rig::followup_with_numbers();
+        let tts = r.say("Сейчас 21 градус, завтра 25", false);
+        r.playing();
+        r.clock(tts, 10_000);
+        r.at(tts, 0);
+        assert_eq!(
+            r.fx.numbers(),
+            ["21°C", ""],
+            "the old number leaves at once"
+        );
+        r.at(tts, 1600);
+        assert_eq!(r.fx.numbers(), ["21°C", "", "21°C"]);
+        r.done(tts, true);
+    }
+
+    #[test]
+    fn a_late_text_waits_for_the_length_once_more() {
+        // A stream's text comes after its playback began and the clock was given up: the
+        // length may still be measured, so the fallback waits another grace.
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        r.ev(Va::RunStart, &[("url", URL)]);
+        r.ev(Va::TtsEnd, &[]);
+        let tts = r.fx.last_play();
+        r.playing();
+        r.grace();
+        assert!(r.fx.numbers().is_empty(), "nothing to show yet");
+        r.ev(Va::TtsStart, &[("text", "Сейчас 21 градус")]);
+        assert!(r.fx.numbers().is_empty(), "the length may still come");
+        assert_eq!(r.fx.armed(Timer::SpeechClock), Some(1000));
+        r.grace();
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), Some(3000));
+        r.done(tts, true);
+    }
+
+    #[test]
+    fn a_length_measured_after_the_text_returns_the_numbers_to_the_speech() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        r.ev(Va::RunStart, &[("url", URL)]);
+        r.ev(Va::IntentProgress, &[("tts_start_streaming", "1")]);
+        let tts = r.fx.last_play();
+        r.playing();
+        r.grace();
+        assert!(r.fx.numbers().is_empty(), "nothing to show yet");
+        r.ev(Va::TtsStart, &[("text", "Сейчас 21 градус, завтра 25")]);
+        assert!(r.fx.numbers().is_empty(), "the length may still come");
+        assert_eq!(r.fx.armed(Timer::SpeechClock), Some(1000));
+        // The helper measured the stream: the queue is back on the player's clock.
+        r.at(tts, 500);
+        r.clock(tts, 10_000);
+        assert_eq!(r.fx.armed(Timer::SpeechClock), None);
+        r.at(tts, 1000);
+        assert!(r.fx.numbers().is_empty());
+        r.at(tts, 1600);
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+        r.at(tts, 4600);
+        assert_eq!(r.fx.numbers(), ["21°C", ""]);
+        r.at(tts, 7800);
+        assert_eq!(r.fx.numbers(), ["21°C", "", "25"]);
+        r.done(tts, true);
+    }
+
+    #[test]
+    fn an_interrupted_answers_clock_is_ignored() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let old = r.say("21", false);
+        // A new dialog straight over the answer: the old play stays pending until its `done`.
+        assert!(r.start(""));
+        let tts = r.say("5", false);
+        r.playing();
+        assert_eq!(
+            r.fx.armed(Timer::SpeechClock),
+            Some(1000),
+            "the new answer waits for its own length"
+        );
+        // The interrupted answer's clock arrives: nothing of it reaches the new one.
+        r.clock(old, 9_000);
+        r.at(old, 0);
+        assert!(r.fx.numbers().is_empty());
+        assert_eq!(r.fx.armed(Timer::SpeechClock), Some(1000));
+        r.done(old, false);
+        r.clock(tts, 3_000);
+        r.at(tts, 0);
+        assert_eq!(r.fx.numbers(), ["5"]);
+        r.done(tts, true);
+    }
+
+    #[test]
+    fn the_numbers_of_an_answer_show_once_it_plays_and_step_every_hold() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("Сейчас 21 градус, завтра 25", false);
+        // Playback began: the first number waits for the track's clock.
+        assert!(r.fx.numbers().is_empty());
+        r.playing();
+        r.clock(tts, 10_000);
+        r.at(tts, 1600);
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+        r.at(tts, 4600);
+        assert_eq!(r.fx.numbers(), ["21°C", ""]);
+        r.at(tts, 7800);
+        assert_eq!(r.fx.numbers(), ["21°C", "", "25"]);
+        // A timer that fires after the cancel sends nothing.
+        r.timer(Timer::SpeechNumber);
+        assert_eq!(r.fx.numbers(), ["21°C", "", "25"]);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        r.done(tts, true);
+    }
+
+    #[test]
+    fn a_twelve_hour_clock_shows_the_time_without_the_leading_zero() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, true, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("Сейчас 9:05", false);
+        r.playing();
+        r.clock(tts, 10_000);
+        r.at(tts, 2800);
+        assert_eq!(r.fx.numbers(), ["9:05"]);
+        r.done(tts, true);
+    }
+
+    #[test]
+    fn a_new_dialog_and_a_cancel_clear_the_numbers_the_end_of_an_answer_keeps_them() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("21", false);
+        r.playing();
+        r.clock(tts, 1_000);
+        r.at(tts, 0);
+        assert_eq!(r.fx.numbers(), ["21"]);
+        // The answer ended: the number stays its hold out after the dialog.
+        r.done(tts, true);
+        assert_eq!(r.phase(), Phase::Idle);
+        assert_eq!(r.fx.numbers(), ["21"]);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), Some(2_000));
+        // A new dialog takes it off at once.
+        assert!(r.start(""));
+        assert!(r.fx.gone());
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        // The button cuts the answer: the number goes with it.
+        r.clear();
+        let tts = r.say("5", false);
+        r.playing();
+        r.clock(tts, 1_000);
+        r.at(tts, 0);
+        assert_eq!(r.fx.numbers(), ["5"]);
+        r.button();
+        assert!(r.fx.gone(), "a cancel takes the number off at once");
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        // An answer that did not finish drops it too.
+        r.clear();
+        assert!(r.start(""));
+        let tts = r.say("5", false);
+        r.playing();
+        r.clock(tts, 1_000);
+        r.at(tts, 0);
+        assert_eq!(r.fx.numbers(), ["5"]);
+        r.done(tts, false);
+        assert!(r.fx.gone(), "a failed answer drops the number too");
+    }
+
+    #[test]
+    fn a_followup_turn_carries_the_queue_and_a_quiet_end_reads_it_on() {
+        let mut r = Rig::followup_with_numbers();
+        // The queue the answer left runs on by wall time.
+        r.wall();
+        assert_eq!(r.fx.numbers(), ["21°C", ""]);
+        r.wall();
+        assert_eq!(r.fx.numbers(), ["21°C", "", "25"]);
+        // The turn ends without an answer: nothing is cleared, the timer goes on.
+        r.timer(Timer::FollowupWait);
+        assert_eq!(r.phase(), Phase::Idle);
+        assert_eq!(r.fx.numbers(), ["21°C", "", "25"]);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), Some(3_000));
+    }
+
+    #[test]
+    fn a_run_ha_ends_without_an_answer_keeps_the_numbers_unless_an_error_was_shown() {
+        let mut r = Rig::followup_with_numbers();
+        r.ev(Va::RunEnd, &[]);
+        assert_eq!(r.phase(), Phase::Idle);
+        assert_eq!(r.fx.numbers(), ["21°C"], "kept: the queue was not reset");
+        assert!(!r.fx.gone());
+
+        let mut r = Rig::followup_with_numbers();
+        r.ev(Va::Error, &[("code", "intent-not-known")]);
+        r.ev(Va::RunEnd, &[]);
+        assert_eq!(r.phase(), Phase::Idle);
+        assert!(r.fx.gone(), "an error takes the number off at once");
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+    }
+
+    #[test]
+    fn an_answer_text_that_never_plays_leaves_no_number_behind() {
+        let mut r = Rig::followup_with_numbers();
+        r.ev(Va::SttEnd, &[]);
+        r.ev(
+            Va::IntentEnd,
+            &[
+                ("continue_conversation", "0"),
+                ("speech", "Хорошо, 5 минут"),
+            ],
+        );
+        // Nothing plays yet: the old number stays; its stale timer goes with the reset.
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        // Nor is the answer's text under the other key.
+        r.ev(Va::TtsStart, &[("text", "Хорошо, 5 минут")]);
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        r.ev(Va::RunEnd, &[]);
+        assert_eq!(r.phase(), Phase::Idle);
+        assert!(r.fx.gone());
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+    }
+
+    #[test]
+    fn the_text_under_tts_start_is_read_alone_too() {
+        let mut r = Rig::processing();
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        r.ev(Va::TtsStart, &[("text", "Сейчас 21 градус")]);
+        assert!(r.fx.numbers().is_empty(), "nothing plays yet");
+        r.ev(Va::TtsEnd, &[]);
+        assert!(
+            r.fx.numbers().is_empty(),
+            "the first number waits for the clock"
+        );
+        let tts = r.fx.last_play();
+        r.playing();
+        r.clock(tts, 10_000);
+        r.at(tts, 3_000);
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+    }
+
+    #[test]
+    fn a_streaming_answer_starts_the_queue_before_its_text_arrives() {
+        let mut r = Rig::processing();
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        // HA streams the answer: playback begins before the text of the answer is known.
+        r.ev(Va::IntentProgress, &[("tts_start_streaming", "1")]);
+        let tts = r.fx.last_play();
+        assert!(r.fx.numbers().is_empty());
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        r.ev(
+            Va::IntentEnd,
+            &[
+                ("continue_conversation", "0"),
+                ("speech", "Сейчас 21 градус"),
+            ],
+        );
+        r.ev(Va::TtsStart, &[("text", "Сейчас 21 градус")]);
+        assert!(
+            r.fx.numbers().is_empty(),
+            "the first number waits for the clock"
+        );
+        r.playing();
+        r.clock(tts, 10_000);
+        r.at(tts, 3_000);
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+    }
+
+    #[test]
+    fn switching_the_numbers_off_clears_the_queue_once() {
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("21", false);
+        r.playing();
+        r.clock(tts, 1_000);
+        r.at(tts, 0);
+        assert_eq!(r.fx.numbers(), ["21"]);
+        r.d.set_spoken_numbers(false, false, &mut r.fx);
+        assert!(r.fx.gone());
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        // Off again, and the queue's timer: nothing more.
+        let gones = r.fx.count(&Call::SpeechGone);
+        r.d.set_spoken_numbers(false, true, &mut r.fx);
+        r.timer(Timer::SpeechNumber);
+        assert_eq!(r.fx.numbers(), ["21"]);
+        assert_eq!(
+            r.fx.count(&Call::SpeechGone),
+            gones,
+            "the second switch-off has nothing to clear"
+        );
+        r.done(tts, true);
+    }
+
+    #[test]
+    fn every_cancel_drops_the_numbers_and_the_second_quiet_end_keeps_them() {
+        // A follow-up turn with «21°C» on screen: each cancel ends the number with the dialog.
+        for (i, name) in [
+            "the button",
+            "the microphone switch",
+            "the lost connection",
+            "the watchdog",
+            "«стоп» in the wake window",
+            "the volume phrase",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut r = Rig::followup_with_numbers();
+            match i {
+                0 => r.button(),
+                1 => r.d.set_mic_enabled(false, &mut r.fx),
+                2 => r.d.on_link_lost(&mut r.fx),
+                3 => r.timer(Timer::Watchdog),
+                5 => r.stt("громкость 5"),
+                _ => {
+                    r.cmd(VoiceCommand::Stop, false);
+                }
+            }
+            assert_eq!(r.phase(), Phase::Idle, "{name}");
+            assert!(r.fx.gone(), "{name}");
+            assert_eq!(r.fx.armed(Timer::SpeechNumber), None, "{name}");
+            assert_eq!(r.fx.numbers(), ["21°C"], "{name}");
+        }
+        // «стоп» over the answer cuts it like the button does.
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("21", false);
+        r.playing();
+        r.clock(tts, 1_000);
+        r.at(tts, 0);
+        r.cmd(VoiceCommand::Stop, false);
+        assert_eq!(r.phase(), Phase::Idle);
+        assert!(r.fx.gone());
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+        // The second quiet end — the follow-up duration set to zero while waiting for speech —
+        // keeps them.
+        let mut r = Rig::followup_with_numbers();
+        r.d.set_followup_duration(0, &mut r.fx);
+        assert_eq!(r.phase(), Phase::Idle);
+        assert!(!r.fx.gone());
+        assert_eq!(r.fx.numbers(), ["21°C"]);
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), Some(311));
+        // After the dialog the queue goes on by its timer alone.
+        let mut r = Rig::new(5);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("Сейчас 21 градус, завтра 25", false);
+        r.playing();
+        r.clock(tts, 2_000);
+        r.at(tts, 311);
+        r.done(tts, true);
+        assert_eq!(r.phase(), Phase::Idle);
+        r.wall();
+        assert_eq!(r.fx.numbers(), ["21°C", ""]);
+        r.wall();
+        assert_eq!(r.fx.numbers(), ["21°C", "", "25"]);
     }
 }

@@ -1552,16 +1552,16 @@ async fn clock_face_select_needs_the_clock_or_its_own_options() {
 
 #[tokio::test]
 async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
-    // pulsar-max patch: core_only still hides the four core clock controls; the text trio is
-    // listed whenever has_clock.
+    // pulsar-max patch: core_only still hides the three core clock controls; the colon blink
+    // switch and the text trio are listed whenever has_clock.
     let dropped = [
         key::SW_CLOCK,
         key::NUMBER_CLOCK_BRI,
         key::SELECT_CLOCK_MUSIC,
-        key::SW_CLOCK_SPOKEN_NUMBERS,
     ];
     let listed = [
         key::SW_CLOCK_COLON_BLINK,
+        key::SW_CLOCK_SPOKEN_NUMBERS,
         key::SELECT_CLOCK_FACE,
         key::SELECT_CLOCK_FORMAT,
         key::SELECT_CLOCK_TEXT_SIZE,
@@ -1571,6 +1571,7 @@ async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
     ];
     let with_state = [
         key::SW_CLOCK_COLON_BLINK,
+        key::SW_CLOCK_SPOKEN_NUMBERS,
         key::SELECT_CLOCK_FACE,
         key::SELECT_CLOCK_FORMAT,
         key::SELECT_CLOCK_TEXT_SIZE,
@@ -1621,11 +1622,10 @@ async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
                     "missing kept state key {k}"
                 );
             }
-            // The four hidden entities still reject device publishes.
+            // The three hidden entities still reject device publishes.
             h.publish_switch(SwitchId::Clock, true);
             h.publish_number(NumberId::ClockBrightness, 50.0);
             h.publish_select(SelectId::ClockMusic, "Off");
-            h.publish_switch(SwitchId::ClockSpokenNumbers, true);
             assert!(p.sync().await.is_empty());
             // The listed text trio gets its states through.
             h.publish_number(NumberId::ClockScroll, 400.0);
@@ -1650,6 +1650,10 @@ async fn clock_core_only_keeps_the_face_the_colon_and_the_format() {
             let got = p.sync().await;
             assert_eq!(got.len(), 1, "{got:?}");
             assert_eq!(state_key(&got[0].1), Some(key::SW_CLOCK_COLON_BLINK));
+            h.publish_switch(SwitchId::ClockSpokenNumbers, true);
+            let got = p.sync().await;
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(state_key(&got[0].1), Some(key::SW_CLOCK_SPOKEN_NUMBERS));
         })
         .await;
 }

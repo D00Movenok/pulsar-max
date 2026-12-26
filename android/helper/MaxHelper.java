@@ -14,23 +14,28 @@ import android.os.Looper;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executor;
 
 /**
  * Audio helpers of pulsar-max, run as root through app_process on Android 9: Android wiring of
  * {@link PlayerCore} and {@link Capture}.
  */
 public final class MaxHelper {
-    private static final long VOLUME_POLL_MS = 500;
+    private static final long POLL_MS = 250;
     private static final String SHELL_PACKAGE = "com.android.shell";
 
     @SuppressWarnings("deprecation")
@@ -138,21 +143,31 @@ public final class MaxHelper {
 
     private static void player() {
         Handler main = new Handler(Looper.getMainLooper());
+        Executor worker = r -> new Thread(r, "length").start();
         PlayerCore core = new PlayerCore(
                 new BufferedWriter(new OutputStreamWriter(new FileOutputStream(FileDescriptor.out), StandardCharsets.UTF_8)),
                 System.err::println,
                 () -> System.exit(0),
                 new MediaBackend(AudioAttributes.CONTENT_TYPE_MUSIC),
-                new MediaBackend(AudioAttributes.CONTENT_TYPE_SPEECH));
+                new MediaBackend(AudioAttributes.CONTENT_TYPE_SPEECH),
+                new UrlFetcher(),
+                worker,
+                main::post);
         core.start(MusicVolume::new);
         main.postDelayed(new Runnable() {
+            int ticks;
+
             @Override
             public void run() {
-                if (core.pollVolume()) {
-                    main.postDelayed(this, VOLUME_POLL_MS);
+                core.pollPosition();
+                ticks++;
+                if (ticks % 2 == 0) {
+                    core.pollVolume();
                 }
+                // Volume dying must not stop the position clock: reschedule always.
+                main.postDelayed(this, POLL_MS);
             }
-        }, VOLUME_POLL_MS);
+        }, POLL_MS);
         new Thread(() -> readCommands(main, core), "stdin").start();
         Looper.loop();
     }
@@ -168,6 +183,42 @@ public final class MaxHelper {
             System.err.println("stdin: " + e);
         }
         main.post(core::shutdown);
+    }
+
+    /** Fetches a whole answer track over http so its length can be counted frame by frame. */
+    private static final class UrlFetcher implements PlayerCore.Fetcher {
+        private static final int MAX_BYTES = 8 << 20;
+
+        @Override
+        public byte[] fetch(String url) throws IOException {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            try {
+                c.setConnectTimeout(2000);
+                c.setReadTimeout(4000);
+                c.setRequestMethod("GET");
+                int code = c.getResponseCode();
+                if (code < 200 || code > 299) {
+                    throw new IOException("HTTP " + code);
+                }
+                InputStream in = c.getInputStream();
+                try {
+                    ByteArrayOutputStream body = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        body.write(buf, 0, n);
+                        if (body.size() > MAX_BYTES) {
+                            return null; // a track that long is not measured
+                        }
+                    }
+                    return body.toByteArray();
+                } finally {
+                    in.close();
+                }
+            } finally {
+                c.disconnect();
+            }
+        }
     }
 
     private static final class MediaBackend implements PlayerCore.Backend {
@@ -217,6 +268,16 @@ public final class MaxHelper {
                 @Override
                 public void release() {
                     player.release();
+                }
+
+                @Override
+                public int durationMs() {
+                    return player.getDuration();
+                }
+
+                @Override
+                public int positionMs() {
+                    return player.getCurrentPosition();
                 }
             };
         }

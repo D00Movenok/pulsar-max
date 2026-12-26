@@ -12,12 +12,12 @@
   когда `clock_faces` непуст (`clock_face_listed()`); остальные «часовые» сущности остаются под
   `has_clock`. Нужно станции со своим экраном вместо часов pulsar-clock
 - `src/types.rs`, `src/server/entities.rs`: флаг `ApiConfig.clock_core_only` (по умолчанию
-  `false`): при `true` вместе с `has_clock` Switch «Clock display», Number «Clock brightness»,
-  Select «Clock music» и Switch «Clock spoken numbers» не объявляются, их состояния не
-  отправляются и не публикуются; остальные «часовые» сущности (select «Clock face», switch
-  «Clock colon blink», select «Clock format», select «Clock text size», действие clock_show_face,
-  Number «Clock text speed», Text «Clock text» и действие clock_show_text) остаются под
-  `has_clock`. Тот же экран вместо часов, но без их ядра (инициализатор `ApiConfig` в
+  `false`): при `true` вместе с `has_clock` Switch «Clock display», Number «Clock brightness» и
+  Select «Clock music» не объявляются, их состояния не отправляются и не публикуются; остальные
+  «часовые» сущности (switch «Clock spoken numbers», select «Clock face», switch «Clock colon
+  blink», select «Clock format», select «Clock text size», действие clock_show_face, Number
+  «Clock text speed», Text «Clock text» и действие clock_show_text) остаются под `has_clock`.
+  Тот же экран вместо часов, но без их ядра (инициализатор `ApiConfig` в
   `src/bin/api_selftest.rs` дополнен полем)
 - `src/types.rs`, `src/messages.rs`, `src/server/entities.rs`, `src/server/commands.rs`:
   select «Clock text size» — сущности нет в upstream: ключ `SELECT_CLOCK_TEXT_SIZE: u32 = 48`

@@ -98,6 +98,9 @@ impl Settings {
                     clock_size_read = true;
                     s.clock.size = Size::parse(value).unwrap_or(s.clock.size);
                 }
+                "clock_spoken_numbers" => {
+                    s.clock.spoken_numbers = flag(value).unwrap_or(s.clock.spoken_numbers);
+                }
                 "tz" => s.tz = value.to_string(),
                 _ => {}
             }
@@ -115,7 +118,7 @@ impl Settings {
             "music_viz={}\nvoice_indication={}\nwake_sound={}\nmic_gain_db={}\n\
              followup_duration_s={}\ncommand_start_offset_ms={}\nclock_face={}\n\
              colon_blink={}\nclock_format={}\ntz={}\nclock_text_speed={}\nclock_text_size={}\n\
-             clock_size={}\n",
+             clock_size={}\nclock_spoken_numbers={}\n",
             self.viz.label(),
             u8::from(self.voice_indication),
             u8::from(self.wake_sound),
@@ -129,6 +132,7 @@ impl Settings {
             self.clock.text_speed_ms,
             self.clock.text_size.label(),
             self.clock.size.label(),
+            u8::from(self.clock.spoken_numbers),
         )
     }
 }
@@ -211,7 +215,10 @@ mod tests {
             mic_gain_db: 0,
             followup_s: 3,
             command_offset_ms: -40,
-            clock: Clock::default(),
+            clock: Clock {
+                spoken_numbers: true,
+                ..Clock::default()
+            },
             tz: String::new(),
         }
     }
@@ -454,6 +461,32 @@ mod tests {
                 .clock
                 .size,
             Size::Middle
+        );
+        assert!(
+            Settings::parse("clock_spoken_numbers=1\n")
+                .clock
+                .spoken_numbers
+        );
+        assert!(
+            !Settings::parse("clock_spoken_numbers=0\n")
+                .clock
+                .spoken_numbers
+        );
+        assert!(
+            !Settings::parse("clock_spoken_numbers=maybe\n")
+                .clock
+                .spoken_numbers
+        );
+        assert!(
+            Settings::parse("clock_spoken_numbers=1\nclock_spoken_numbers=maybe\n")
+                .clock
+                .spoken_numbers
+        );
+        assert!(!Settings::parse("").clock.spoken_numbers);
+        let text = Settings::parse("").serialize();
+        assert!(
+            text.contains("clock_size=Middle\nclock_spoken_numbers=0\n"),
+            "{text}"
         );
     }
 

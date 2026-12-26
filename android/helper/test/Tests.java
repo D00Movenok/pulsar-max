@@ -42,6 +42,7 @@ final class Tests {
     public static void main(String[] args) {
         Tests t = new Tests();
         PlayerCoreTest.register(t);
+        Mp3LengthTest.register(t);
         CaptureTest.register(t);
         System.out.println(t.passed + " passed, " + t.failed.size() + " failed" + (t.failed.isEmpty() ? "" : ": " + t.failed));
         System.exit(t.failed.isEmpty() ? 0 : 1);

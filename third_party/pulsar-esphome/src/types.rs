@@ -68,10 +68,10 @@ pub struct ApiConfig {
     /// действий clock_show_text / clock_show_face, их состояния не отправляются. Select «Clock
     /// face» объявляется и без часов (при непустом `clock_faces`).
     pub has_clock: bool,
-    /// pulsar-max patch: with has_clock, the Clock display switch, Clock brightness number,
-    /// Clock music select and Clock spoken numbers switch stay unlisted; the Clock text speed
-    /// number, Clock text, the Clock text size select and the clock_show_text action are listed
-    /// and served regardless of this flag.
+    /// pulsar-max patch: with has_clock, the Clock display switch, Clock brightness number and
+    /// Clock music select stay unlisted; the Clock spoken numbers switch is listed and served
+    /// whenever has_clock, and the Clock text speed number, Clock text, the Clock text size
+    /// select and the clock_show_text action are listed and served regardless of this flag.
     pub clock_core_only: bool,
     /// false: no Illuminance sensor or lux states.
     pub has_lux: bool,

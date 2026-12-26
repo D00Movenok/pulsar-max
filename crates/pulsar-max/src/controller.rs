@@ -62,6 +62,8 @@ pub struct Controller {
     preroll: Preroll,
     wake: Option<WakeHandle>,
     pairing_prompt: bool,
+    /// The pairing code on the screen; the dashes stand in only while it is `None`.
+    pairing_code: Option<String>,
     ownership: MusicOwnership,
     screen_choice: ScreenChoice,
     /// Order of the last accepted Sendspin stream start (as in pulsar).
@@ -143,6 +145,7 @@ impl Controller {
             preroll: Preroll::new(PREROLL_SAMPLES),
             wake,
             pairing_prompt: false,
+            pairing_code: None,
             ownership: MusicOwnership::default(),
             screen_choice: ScreenChoice::default(),
             audio_start: 0,
@@ -166,6 +169,11 @@ impl Controller {
             s.set_text_speed(self.settings.clock.text_speed_ms);
             s.set_text_size(self.settings.clock.text_size);
         }
+        self.dialog.set_spoken_numbers(
+            self.settings.clock.spoken_numbers,
+            self.settings.clock.format == Format::H12,
+            &mut self.fx,
+        );
     }
 
     /// `restart`: a new playback began (io.sdk's spectrum start).
@@ -286,6 +294,7 @@ impl Controller {
         api.publish_select(SelectId::ClockFormat, s.clock.format.label());
         api.publish_select(SelectId::ClockTextSize, s.clock.text_size.label());
         api.publish_switch(SwitchId::ClockColonBlink, s.clock.colon_blink);
+        api.publish_switch(SwitchId::ClockSpokenNumbers, s.clock.spoken_numbers);
         api.publish_number(NumberId::ClockScroll, f32::from(s.clock.text_speed_ms));
         api.publish_text(TextId::ClockText, &self.clock_text);
         if let Some(lux) = self.lux {
@@ -366,6 +375,9 @@ impl Controller {
                 self.fx.publish_media();
                 self.update_screen(started);
             }
+            PlayerEvent::State(Channel::Announce, PlayState::Playing) => {
+                self.dialog.on_speech_playing(&mut self.fx);
+            }
             PlayerEvent::State(Channel::Announce, _) | PlayerEvent::Ready => {}
             PlayerEvent::Volume { index, max } => {
                 let v = media::volume_from_index(index, max);
@@ -379,6 +391,12 @@ impl Controller {
                     ss.report_volume(c.volume, self.fx.muted);
                 }
                 self.fx.publish_media();
+            }
+            PlayerEvent::Duration { id, ms } => {
+                self.dialog.on_speech_duration(id, ms, &mut self.fx)
+            }
+            PlayerEvent::Position { id, ms } => {
+                self.dialog.on_speech_position(id, ms, &mut self.fx)
             }
         }
     }
@@ -612,6 +630,13 @@ impl Controller {
         }
     }
 
+    /// The pairing code is a screen layer; `None` takes it off.
+    fn show_pairing_code(&mut self, code: Option<String>) {
+        if let Some(s) = &self.fx.screen {
+            s.pairing_code(code);
+        }
+    }
+
     pub fn on_sendspin(&mut self, ev: SendspinEvent) {
         match ev {
             SendspinEvent::Stream(order) => {
@@ -638,8 +663,20 @@ impl Controller {
             }
             SendspinEvent::Volume(v) => self.fx.set_volume(v),
             SendspinEvent::Mute(m) => self.fx.set_muted(m),
-            SendspinEvent::PairingWindow(open) => self.pairing_prompt = open,
-            SendspinEvent::PairingCode(_) | SendspinEvent::Music(_) => return,
+            SendspinEvent::PairingWindow(open) => {
+                self.pairing_prompt = open;
+                // The owner reads the code off the screen to type it into the server: a code
+                // shown stays until the library withdraws it; the window moves the dashes only.
+                if self.pairing_code.is_none() {
+                    self.show_pairing_code(open.then(|| "----".to_owned()));
+                }
+            }
+            SendspinEvent::PairingCode(code) => {
+                self.pairing_code = (!code.is_empty()).then_some(code);
+                let code = self.pairing_code.clone();
+                self.show_pairing_code(code);
+            }
+            SendspinEvent::Music(_) => return,
         }
         self.fx.publish_media();
     }
@@ -668,6 +705,11 @@ impl Controller {
                 self.dialog.set_start_earcon(url);
                 self.fx.api.publish_switch(id, on);
                 return;
+            }
+            SwitchId::ClockSpokenNumbers => {
+                self.settings.clock.spoken_numbers = on;
+                self.store_settings();
+                self.apply_clock();
             }
             _ => {}
         }
@@ -893,6 +935,18 @@ impl Effects for Fx {
             s.show_ui(ui);
         }
     }
+
+    fn speech_number(&mut self, text: &str) {
+        if let Some(s) = &self.screen {
+            s.speech_number(text);
+        }
+    }
+
+    fn speech_number_gone(&mut self) {
+        if let Some(s) = &self.screen {
+            s.speech_number_gone();
+        }
+    }
 }
 
 fn media_cmd(cmd: MediaCommand) -> MediaCmd {
@@ -913,7 +967,11 @@ fn log_voice_event(ev: Va, data: &HashMap<String, String>) {
     let get = |k: &str| data.get(k).map_or("", String::as_str);
     match ev {
         Va::SttEnd | Va::TtsStart => info!("voice: {ev:?} '{}'", get("text")),
-        Va::IntentEnd => info!("voice: {ev:?} continue={}", get("continue_conversation")),
+        Va::IntentEnd => info!(
+            "voice: {ev:?} continue={} speech={:?}",
+            get("continue_conversation"),
+            get("speech")
+        ),
         Va::Error => warn!("voice: {ev:?} {}: {}", get("code"), get("message")),
         _ => info!("voice: {ev:?}"),
     }

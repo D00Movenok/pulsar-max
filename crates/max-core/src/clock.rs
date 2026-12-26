@@ -119,8 +119,10 @@ pub struct Clock {
     pub text_speed_ms: u16,
     /// The size of the owner's text on the screen.
     pub text_size: TextSize,
-    /// The size of the clock raster for the timer countdown.
+    /// The size of the clock raster for the timer countdown and the answer's numbers.
     pub size: Size,
+    /// The «Clock spoken numbers» switch: the answer's numbers show on the screen.
+    pub spoken_numbers: bool,
 }
 
 impl Default for Clock {
@@ -132,6 +134,7 @@ impl Default for Clock {
             text_speed_ms: 400,
             text_size: TextSize::Middle,
             size: Size::Middle,
+            spoken_numbers: false,
         }
     }
 }

@@ -304,14 +304,13 @@ impl Server {
         self.send_msg(id, msg::DEVICE_CAPS_RESP, &w);
     }
 
-    /// pulsar-max patch: with clock_core_only the Clock display switch, Clock brightness number,
-    /// Clock music select and Clock spoken numbers switch act as without has_clock.
+    /// pulsar-max patch: with clock_core_only the Clock display switch, Clock brightness number
+    /// and Clock music select act as without has_clock; the Clock spoken numbers switch is
+    /// listed whenever has_clock.
     fn switch_listed(&self, id: SwitchId) -> bool {
         match id {
-            SwitchId::Clock | SwitchId::ClockSpokenNumbers => {
-                self.cfg.has_clock && !self.cfg.clock_core_only
-            }
-            SwitchId::ClockColonBlink => self.cfg.has_clock,
+            SwitchId::Clock => self.cfg.has_clock && !self.cfg.clock_core_only,
+            SwitchId::ClockColonBlink | SwitchId::ClockSpokenNumbers => self.cfg.has_clock,
             SwitchId::ClockAutoBrightness => self.cfg.has_clock && self.cfg.has_auto_brightness,
             SwitchId::Microphones
             | SwitchId::AutoUpdate
@@ -339,7 +338,11 @@ impl Server {
             (1, FORMAT_PURPOSE_ANNOUNCEMENT),
         ] {
             let mut s = Writer::new();
-            s.str(1, "flac", false);
+            // pulsar-max patch: MP3, not upstream's FLAC. Android's MediaPlayer learns a
+            // stream's length from MP3 alone: the FLAC Home Assistant converts through a pipe
+            // has no sample count in its header, and the daemon's answer numbers follow that
+            // length.
+            s.str(1, "mp3", false);
             s.u32(2, 48000, false);
             s.u32(3, channels, false);
             s.u32(4, purpose, false);
@@ -1155,10 +1158,9 @@ impl Server {
                 }
             }
             Publish::Switch(id, v) => {
-                // pulsar-max patch: the Clock spoken numbers switch joins the display switch.
-                if matches!(id, SwitchId::Clock | SwitchId::ClockSpokenNumbers)
-                    && (!has_clock || self.cfg.clock_core_only)
-                {
+                // pulsar-max patch: only the Clock display switch is hidden by clock_core_only;
+                // the Clock spoken numbers switch is served whenever has_clock.
+                if matches!(id, SwitchId::Clock) && (!has_clock || self.cfg.clock_core_only) {
                     return;
                 }
                 let (s, key) = match id {

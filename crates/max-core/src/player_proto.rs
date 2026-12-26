@@ -13,8 +13,24 @@ pub enum PlayState {
 pub enum PlayerEvent {
     Ready,
     State(Channel, PlayState),
-    Done { id: PlayId, ok: bool },
-    Volume { index: u32, max: u32 },
+    Done {
+        id: PlayId,
+        ok: bool,
+    },
+    Volume {
+        index: u32,
+        max: u32,
+    },
+    /// The track's length, once it is prepared — when the helper knows it.
+    Duration {
+        id: PlayId,
+        ms: u32,
+    },
+    /// Where the playing track is, every poll while it plays.
+    Position {
+        id: PlayId,
+        ms: u32,
+    },
 }
 
 pub fn channel_name(ch: Channel) -> &'static str {
@@ -98,6 +114,20 @@ pub fn parse_event(line: &str) -> Option<PlayerEvent> {
         ["volume", index, max] => {
             let (index, max) = (index.parse().ok()?, max.parse().ok()?);
             (max > 0 && index <= max).then_some(PlayerEvent::Volume { index, max })
+        }
+        ["duration", ch, id, ms] => {
+            let _ = channel_of(ch)?;
+            Some(PlayerEvent::Duration {
+                id: PlayId(id.parse().ok()?),
+                ms: ms.parse().ok()?,
+            })
+        }
+        ["position", ch, id, ms] => {
+            let _ = channel_of(ch)?;
+            Some(PlayerEvent::Position {
+                id: PlayId(id.parse().ok()?),
+                ms: ms.parse().ok()?,
+            })
         }
         _ => None,
     }
@@ -188,6 +218,32 @@ mod tests {
                 max: 100
             })
         );
+    }
+
+    #[test]
+    fn duration_and_position_carry_the_play_id() {
+        assert_eq!(
+            parse_event("duration\tannounce\t7\t12345"),
+            Some(PlayerEvent::Duration {
+                id: PlayId(7),
+                ms: 12345
+            })
+        );
+        assert_eq!(
+            parse_event("position\tmusic\t9\t250"),
+            Some(PlayerEvent::Position {
+                id: PlayId(9),
+                ms: 250
+            })
+        );
+        for bad in [
+            "duration\tannounce\t7",
+            "position\tannounce\t7\t-1",
+            "duration\tradio\t7\t1",
+            "duration\tannounce\tx\t1",
+        ] {
+            assert_eq!(parse_event(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ if [ -x /usr/libexec/java_home ]; then
 fi
 : "${JAVA_HOME:?set JAVA_HOME to a JDK 17}"
 export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
-CORE="PlayerCore.java Capture.java"
+CORE="PlayerCore.java Mp3Length.java Capture.java"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

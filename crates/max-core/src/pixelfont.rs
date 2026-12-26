@@ -136,7 +136,8 @@ pub struct Scroll {
 const SPACE_W: usize = 3;
 
 /// Draws the line of characters from `x0` in the cell rows `y0..y0 + size.cell_rows()`: the
-/// cells' ink only, so their blank columns stay blank.
+/// cells' ink only, so their blank columns stay blank. Every non-space cell's columns
+/// `x..x + w` go into `cells`.
 fn draw_line(
     f: &mut Frame,
     chars: &[char],
@@ -144,6 +145,7 @@ fn draw_line(
     y0: usize,
     size: TextSize,
     digits: Option<&Font>,
+    cells: &mut Vec<(usize, usize)>,
 ) {
     let mut x = x0;
     for &c in chars {
@@ -152,6 +154,7 @@ fn draw_line(
             continue;
         }
         let s = shape(c, size, digits).expect("the cleaned text holds only known characters");
+        cells.push((x, x + s.w));
         for r in 0..size.cell_rows() {
             for dx in 0..s.w {
                 if s.rows[r] >> dx & 1 != 0 {
@@ -297,12 +300,163 @@ fn shape(c: char, size: TextSize, digits: Option<&Font>) -> Option<Shape> {
 }
 
 /// Two centered lines: the first in the rows 0–7, the second in 8–15. Only Middle splits; the
-/// halves' widths come from the layout's single measuring pass.
-fn two_lines(l: &[char], r: &[char], l_w: usize, r_w: usize, digits: Option<&Font>) -> Text {
+/// halves' widths come from the layout's single measuring pass. Both lines' cells go into
+/// `cells`, sorted by `x`.
+fn two_lines(
+    l: &[char],
+    r: &[char],
+    l_w: usize,
+    r_w: usize,
+    digits: Option<&Font>,
+    cells: &mut Vec<(usize, usize)>,
+) -> Text {
     let mut f = [0; FRAME_BYTES];
-    draw_line(&mut f, l, (WIDTH - l_w) / 2, 0, TextSize::Middle, digits);
-    draw_line(&mut f, r, (WIDTH - r_w) / 2, 8, TextSize::Middle, digits);
+    draw_line(
+        &mut f,
+        l,
+        (WIDTH - l_w) / 2,
+        0,
+        TextSize::Middle,
+        digits,
+        cells,
+    );
+    draw_line(
+        &mut f,
+        r,
+        (WIDTH - r_w) / 2,
+        8,
+        TextSize::Middle,
+        digits,
+        cells,
+    );
+    cells.sort_by_key(|&(x, _)| x);
     Text::Still(f)
+}
+
+/// Lays the text out by the rules of [`Text::layout`] and with it the columns of every
+/// character's cell, `x..x + w` (a space is not a character; a two-line layout gives the
+/// cells of both lines sorted by `x`; a marquee gives the cells of the whole text laid out
+/// as a line is — one blank column between neighbours, a space four columns wide): the
+/// strips the roll travels character by character.
+pub fn layout_runs(
+    text: &str,
+    step_ms: u16,
+    size: TextSize,
+    digits: Option<&Font>,
+) -> Option<(Text, Vec<(usize, usize)>)> {
+    let step_ms = step_ms.clamp(SCROLL_MIN_MS, SCROLL_MAX_MS);
+    let all: Vec<char> = text
+        .chars()
+        .filter(|&c| c == ' ' || (!c.is_control() && Glyph::of(c).is_some()))
+        .collect();
+    let start = all.iter().position(|&c| c != ' ')?;
+    let end = all.iter().rposition(|&c| c != ' ')?;
+    let chars = &all[start..=end];
+    let n = chars.len();
+    // Every character's width, once per layout; the running totals answer the width of any
+    // slice of the text without reshaping its characters — the rules below compare the
+    // sides of a cut a few dozen times.
+    let mut pre = Vec::with_capacity(n + 1);
+    let mut acc = 0;
+    pre.push(0);
+    for &c in chars {
+        acc += if c == ' ' {
+            SPACE_W
+        } else {
+            shape(c, size, digits).map_or(SPACE_W, |s| s.w)
+        };
+        pre.push(acc);
+    }
+    // The width of chars[a..b], its edge spaces trimmed out.
+    let span = |a: usize, b: usize| pre[b] - pre[a] + (b - a).saturating_sub(1);
+    // The bounds of chars[..i] and chars[i..] with their edge spaces trimmed.
+    let left_end = |i: usize| {
+        chars[..i]
+            .iter()
+            .rposition(|&c| c != ' ')
+            .map_or(0, |p| p + 1)
+    };
+    let right_start = |i: usize| {
+        chars[i..]
+            .iter()
+            .position(|&c| c != ' ')
+            .map_or(n, |p| i + p)
+    };
+    let middle = size == TextSize::Middle;
+    // The space whose sides are non-empty and at most a line wide without their edge spaces
+    // (every space of a run gives the same sides, so the nearest to the middle wins), the
+    // nearest one to the middle of the text (ties: the smaller index). Two lines exist only
+    // in Middle: a ten-row Large cell does not fit twice into sixteen rows.
+    let space = if middle {
+        (0..n)
+            .filter(|&i| chars[i] == ' ')
+            .filter(|&i| {
+                let (le, rs) = (left_end(i), right_start(i + 1));
+                le > 0 && rs < n && span(0, le) <= WIDTH && span(rs, n) <= WIDTH
+            })
+            .min_by_key(|&i| (2 * i).abs_diff(n))
+    } else {
+        None
+    };
+    if let Some(i) = space {
+        let (le, rs) = (left_end(i), right_start(i + 1));
+        let mut cells = Vec::new();
+        let t = two_lines(
+            &chars[..le],
+            &chars[rs..],
+            span(0, le),
+            span(rs, n),
+            digits,
+            &mut cells,
+        );
+        return Some((t, cells));
+    }
+    let total = span(0, n);
+    if total <= WIDTH {
+        let mut f = [0; FRAME_BYTES];
+        let mut cells = Vec::new();
+        draw_line(
+            &mut f,
+            chars,
+            (WIDTH - total) / 2,
+            size.single_y0(),
+            size,
+            digits,
+            &mut cells,
+        );
+        return Some((Text::Still(f), cells));
+    }
+    if middle {
+        // The cut in half by width: the index whose sides differ least (ties: the smaller
+        // index), when both are at most a line wide.
+        let mut best = None;
+        for i in 1..n {
+            let (le, rs) = (left_end(i), right_start(i));
+            let d = span(0, le).abs_diff(span(rs, n));
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        if let Some((i, _)) = best
+            && span(0, left_end(i)) <= WIDTH
+            && span(right_start(i), n) <= WIDTH
+        {
+            let (le, rs) = (left_end(i), right_start(i));
+            let mut cells = Vec::new();
+            let t = two_lines(
+                &chars[..le],
+                &chars[rs..],
+                span(0, le),
+                span(rs, n),
+                digits,
+                &mut cells,
+            );
+            return Some((t, cells));
+        }
+    }
+    let mut cells = Vec::new();
+    let s = Scroll::of(chars, step_ms, size, digits, &mut cells);
+    Some((Text::Scroll(s), cells))
 }
 
 impl Text {
@@ -315,109 +469,7 @@ impl Text {
     /// it is a marquee of one pixel a step. Large has no two lines: the text that fits is one
     /// tall centered line, wider — a marquee whose columns are the ten rows of the same cells.
     pub fn layout(text: &str, step_ms: u16, size: TextSize, digits: Option<&Font>) -> Option<Text> {
-        let step_ms = step_ms.clamp(SCROLL_MIN_MS, SCROLL_MAX_MS);
-        let all: Vec<char> = text
-            .chars()
-            .filter(|&c| c == ' ' || (!c.is_control() && Glyph::of(c).is_some()))
-            .collect();
-        let start = all.iter().position(|&c| c != ' ')?;
-        let end = all.iter().rposition(|&c| c != ' ')?;
-        let chars = &all[start..=end];
-        let n = chars.len();
-        // Every character's width, once per layout; the running totals answer the width of any
-        // slice of the text without reshaping its characters — the rules below compare the
-        // sides of a cut a few dozen times.
-        let mut pre = Vec::with_capacity(n + 1);
-        let mut acc = 0;
-        pre.push(0);
-        for &c in chars {
-            acc += if c == ' ' {
-                SPACE_W
-            } else {
-                shape(c, size, digits).map_or(SPACE_W, |s| s.w)
-            };
-            pre.push(acc);
-        }
-        // The width of chars[a..b], its edge spaces trimmed out.
-        let span = |a: usize, b: usize| pre[b] - pre[a] + (b - a).saturating_sub(1);
-        // The bounds of chars[..i] and chars[i..] with their edge spaces trimmed.
-        let left_end = |i: usize| {
-            chars[..i]
-                .iter()
-                .rposition(|&c| c != ' ')
-                .map_or(0, |p| p + 1)
-        };
-        let right_start = |i: usize| {
-            chars[i..]
-                .iter()
-                .position(|&c| c != ' ')
-                .map_or(n, |p| i + p)
-        };
-        let middle = size == TextSize::Middle;
-        // The space whose sides are non-empty and at most a line wide without their edge spaces
-        // (every space of a run gives the same sides, so the nearest to the middle wins), the
-        // nearest one to the middle of the text (ties: the smaller index). Two lines exist only
-        // in Middle: a ten-row Large cell does not fit twice into sixteen rows.
-        let space = if middle {
-            (0..n)
-                .filter(|&i| chars[i] == ' ')
-                .filter(|&i| {
-                    let (le, rs) = (left_end(i), right_start(i + 1));
-                    le > 0 && rs < n && span(0, le) <= WIDTH && span(rs, n) <= WIDTH
-                })
-                .min_by_key(|&i| (2 * i).abs_diff(n))
-        } else {
-            None
-        };
-        if let Some(i) = space {
-            let (le, rs) = (left_end(i), right_start(i + 1));
-            return Some(two_lines(
-                &chars[..le],
-                &chars[rs..],
-                span(0, le),
-                span(rs, n),
-                digits,
-            ));
-        }
-        let total = span(0, n);
-        if total <= WIDTH {
-            let mut f = [0; FRAME_BYTES];
-            draw_line(
-                &mut f,
-                chars,
-                (WIDTH - total) / 2,
-                size.single_y0(),
-                size,
-                digits,
-            );
-            return Some(Text::Still(f));
-        }
-        if middle {
-            // The cut in half by width: the index whose sides differ least (ties: the smaller
-            // index), when both are at most a line wide.
-            let mut best = None;
-            for i in 1..n {
-                let (le, rs) = (left_end(i), right_start(i));
-                let d = span(0, le).abs_diff(span(rs, n));
-                if best.is_none_or(|(_, bd)| d < bd) {
-                    best = Some((i, d));
-                }
-            }
-            if let Some((i, _)) = best
-                && span(0, left_end(i)) <= WIDTH
-                && span(right_start(i), n) <= WIDTH
-            {
-                let (le, rs) = (left_end(i), right_start(i));
-                return Some(two_lines(
-                    &chars[..le],
-                    &chars[rs..],
-                    span(0, le),
-                    span(rs, n),
-                    digits,
-                ));
-            }
-        }
-        Some(Text::Scroll(Scroll::of(chars, step_ms, size, digits)))
+        layout_runs(text, step_ms, size, digits).map(|(t, _)| t)
     }
 
     /// The frame in the moment `t_ms` from the beginning and how long until it changes (>= 1;
@@ -436,7 +488,13 @@ impl Text {
 }
 
 impl Scroll {
-    fn of(chars: &[char], step_ms: u16, size: TextSize, digits: Option<&Font>) -> Scroll {
+    fn of(
+        chars: &[char],
+        step_ms: u16,
+        size: TextSize,
+        digits: Option<&Font>,
+        cells: &mut Vec<(usize, usize)>,
+    ) -> Scroll {
         let mut cols = Vec::new();
         for &c in chars {
             if c == ' ' {
@@ -444,6 +502,7 @@ impl Scroll {
             } else {
                 let s =
                     shape(c, size, digits).expect("the cleaned text holds only known characters");
+                cells.push((cols.len(), cols.len() + s.w));
                 for dx in 0..s.w {
                     let mut col = 0u16;
                     for r in 0..size.cell_rows() {
@@ -1248,5 +1307,92 @@ mod tests {
         assert_eq!(scroll_ms(149.6), Some(150));
         assert_eq!(scroll_ms(f32::NAN), None);
         assert_eq!(scroll_ms(f32::INFINITY), None);
+    }
+
+    /// The screen columns a frame lights.
+    fn lit_cols(f: &Frame) -> Vec<usize> {
+        (0..WIDTH)
+            .filter(|&x| (0..crate::screen::HEIGHT).any(|y| lit(f, x, y)))
+            .collect()
+    }
+
+    /// The columns the runs cover.
+    fn covered(runs: &[(usize, usize)]) -> Vec<usize> {
+        (0..WIDTH)
+            .filter(|&x| runs.iter().any(|&(a, b)| a <= x && x < b))
+            .collect()
+    }
+
+    #[test]
+    fn the_layout_gives_the_cells_of_every_character() {
+        // «12:34» in Middle, the stock raster: five cells, the colon one wide, exactly one
+        // empty column between neighbours; the cells' union is exactly the frame's lit
+        // columns, and `Text::layout` gives the same frame.
+        let font = crate::clockfont::test_font(4, 7);
+        let (t, runs) = layout_runs("12:34", 400, TextSize::Middle, Some(&font)).unwrap();
+        assert_eq!(runs, vec![(2, 6), (7, 11), (12, 13), (14, 18), (19, 23)]);
+        let f = t.at(0).0;
+        assert_eq!(covered(&runs), lit_cols(&f));
+        assert_eq!(
+            Text::layout("12:34", 400, TextSize::Middle, Some(&font))
+                .unwrap()
+                .at(0)
+                .0,
+            f
+        );
+
+        // «С НГ!» on two lines: the cells of both, sorted by x — «С» from the top half, the
+        // rest from the bottom one.
+        let (t, runs) = layout_runs("С НГ!", 400, TextSize::Middle, None).unwrap();
+        let f = t.at(0).0;
+        assert_eq!(
+            f,
+            halves(
+                &columns("С", TextSize::Middle),
+                &columns("НГ!", TextSize::Middle)
+            )
+        );
+        assert_eq!(
+            Text::layout("С НГ!", 400, TextSize::Middle, None)
+                .unwrap()
+                .at(0)
+                .0,
+            f
+        );
+        let w = |c| shape(c, TextSize::Middle, None).unwrap().w;
+        let mut want = vec![((WIDTH - w('С')) / 2, (WIDTH - w('С')) / 2 + w('С'))];
+        let bx = (WIDTH - (w('Н') + 1 + w('Г') + 1 + w('!'))) / 2;
+        want.extend([
+            (bx, bx + w('Н')),
+            (bx + w('Н') + 1, bx + w('Н') + 1 + w('Г')),
+            (bx + w('Н') + w('Г') + 2, bx + w('Н') + w('Г') + 2 + w('!')),
+        ]);
+        want.sort_unstable_by_key(|&(x, _)| x);
+        assert_eq!(runs, want, "the cells of both lines");
+        assert_eq!(covered(&runs), lit_cols(&f));
+
+        // «Привет, мир!» is a marquee in Large: the cells of the whole text, as `columns`
+        // lays them out.
+        let (t, runs) = layout_runs("Привет, мир!", 400, TextSize::Large, None).unwrap();
+        assert!(matches!(t, Text::Scroll(_)));
+        let mut want = Vec::new();
+        let mut x = 0;
+        for c in "Привет, мир!".chars() {
+            if c == ' ' {
+                x += SPACE_W + 1;
+            } else {
+                let cw = shape(c, TextSize::Large, None).unwrap().w;
+                want.push((x, x + cw));
+                x += cw + 1;
+            }
+        }
+        assert_eq!(runs, want);
+        assert_eq!(
+            Text::layout("Привет, мир!", 400, TextSize::Large, None)
+                .unwrap()
+                .at(0)
+                .0,
+            t.at(0).0
+        );
     }
 }

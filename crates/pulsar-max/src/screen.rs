@@ -9,7 +9,8 @@ use max_core::clock::{Clock, Face, Fonts, blank, colon_on, picture_step_ms, rest
 use max_core::clockfont::{Font, Size, render_time};
 use max_core::dialog::{HaTimerEvent, Ui};
 use max_core::gifanim::{Animation, Reel, SMILE_ROUNDS};
-use max_core::pixelfont::{Text, TextSize, temporary_text_ms};
+use max_core::pixelfont::{Text, TextSize, layout_runs, temporary_text_ms};
+use max_core::roll::{Roll, merge};
 use max_core::screen::{FRAME_BYTES, Film, Frame, ScreenOwner, Source, Voice};
 use max_core::spectrogram::{Analyzer, Spectrogram, Spectrum, Style};
 use max_core::spectrum_sync::{MusicChunk, MusicSource, TapFormat};
@@ -178,6 +179,22 @@ struct OwnText {
     since_ms: i64,
 }
 
+/// A still layer the daemon owns for a while: the pairing code.
+struct Still {
+    laid: Text,
+    since_ms: i64,
+}
+
+/// The answer's number on screen: the stock's roll through its entry, rest and exit — or a
+/// marquee, which shows as it is.
+enum Number {
+    Roll(Box<Roll>),
+    Marquee { laid: Box<Text>, since_ms: i64 },
+}
+
+/// A laid number: the text and the columns of its characters' cells.
+type LaidNumber = (Text, Vec<(usize, usize)>);
+
 #[derive(Debug)]
 enum Cmd {
     Show {
@@ -205,6 +222,9 @@ enum Cmd {
         text: Option<String>,
         seconds: i32,
     },
+    PairingCode(Option<String>),
+    SpokenNumber(Option<String>),
+    SpeechNumberGone,
     Ui(Ui),
     VoiceIndication(bool),
     ForeignDraw,
@@ -365,6 +385,22 @@ impl ScreenHandle {
         self.send(Cmd::ShowText { text, seconds });
     }
 
+    pub fn pairing_code(&self, code: Option<String>) {
+        self.send(Cmd::PairingCode(code));
+    }
+
+    pub fn speech_number(&self, text: &str) {
+        self.send(Cmd::SpokenNumber(
+            (!text.is_empty()).then(|| text.to_owned()),
+        ));
+    }
+
+    /// Takes the number off at once (a cancel): the layer drops without an exit, and what is
+    /// under it — the answer's film or the rest picture — shows the same frame.
+    pub fn speech_number_gone(&self) {
+        self.send(Cmd::SpeechNumberGone);
+    }
+
     pub fn show_ui(&self, ui: Ui) {
         self.send(Cmd::Ui(ui));
     }
@@ -487,6 +523,12 @@ struct Screen<'a> {
     overlay: Option<Overlay>,
     /// The own text above the time, under the temporary layer.
     text: Option<OwnText>,
+    /// The Sendspin pairing code: the top layer, over the voice films and music too.
+    code: Option<Still>,
+    /// The answer's number now on screen, above the voice films except the timer bell.
+    number: Option<Number>,
+    /// What the screen shows once the current roll's exit is over (`Some(None)`: nothing).
+    pending: Option<Option<LaidNumber>>,
     /// The scroll step of the own text and the temporary layer's text.
     text_speed_ms: u16,
     /// The size of the own text and the temporary layer's text.
@@ -579,8 +621,9 @@ impl Screen<'_> {
                     self.idle = frame;
                     self.owner.set_idle(frame);
                 }
-                // A voice film keeps the screen: the rest picture comes when the film is over.
-                if self.voice.film().is_none() {
+                // A voice film or one of our layers keeps the screen: the rest picture comes
+                // when it is gone.
+                if !self.taken() {
                     self.stop_into_idle();
                 }
             }
@@ -657,8 +700,69 @@ impl Screen<'_> {
                 });
                 self.picture_changed();
             }
+            Cmd::PairingCode(code) => {
+                let laid = code.as_ref().and_then(|code| self.lay_code(code));
+                self.code = laid.map(|laid| Still {
+                    laid,
+                    since_ms: now_ms(monotonic_ns()),
+                });
+                self.picture_changed();
+            }
+            Cmd::SpokenNumber(text) => {
+                let now = now_ms(monotonic_ns());
+                let laid = text.as_ref().and_then(|raw| self.lay_number_runs(raw));
+                match laid {
+                    // A marquee shows as it is: it replaces whatever is on screen at once, a
+                    // roll too.
+                    Some((laid, _)) if laid.moves() => {
+                        self.number = Some(Number::Marquee {
+                            laid: Box::new(laid),
+                            since_ms: now,
+                        });
+                        self.pending = None;
+                    }
+                    other => {
+                        let over = matches!(&self.number, Some(Number::Roll(r)) if r.over(now));
+                        // A roll a command already sent away (`pending` is set then) is
+                        // leaving: only the pending decision changes.
+                        let leaving = matches!(&self.number, Some(Number::Roll(r)) if !over && self.pending.is_some());
+                        if let Some(Number::Roll(roll)) = self.number.as_mut()
+                            && !over
+                        {
+                            if !leaving {
+                                roll.leaves(now);
+                            }
+                            self.pending = Some(other);
+                        } else {
+                            // Nothing on screen (a marquee is dropped at once, and a finished
+                            // exit is as good as nothing): the number enters now.
+                            self.number = other.map(|(still, runs)| {
+                                Number::Roll(Box::new(Roll::enters(
+                                    still.at(0).0,
+                                    merge(runs),
+                                    now,
+                                )))
+                            });
+                            self.pending = None;
+                        }
+                    }
+                }
+                self.picture_changed();
+            }
+            Cmd::SpeechNumberGone => {
+                // A cancel takes the layer off without the exit.
+                self.number = None;
+                self.pending = None;
+                self.picture_changed();
+            }
             Cmd::Ui(ui) => {
                 self.voice.show(ui, now_ms(monotonic_ns()));
+                // A number holds the screen past the dialog: the out film's tail would show
+                // after the number, so the dialog ends without it.
+                if ui == Ui::Idle && self.number_on_screen() && self.voice.film() == Some(Film::Out)
+                {
+                    self.voice.clear();
+                }
                 self.picture_changed();
             }
             Cmd::VoiceIndication(on) => {
@@ -718,6 +822,58 @@ impl Screen<'_> {
         Text::layout(raw, self.text_speed_ms, self.text_size, self.digits())
     }
 
+    /// The pairing code in the Middle raster: six characters always stand as two lines of
+    /// three, «123» over «456», even when narrow ones would fit one line.
+    fn lay_code(&self, code: &str) -> Option<Text> {
+        let text: String = if code.chars().count() == 6 {
+            code.chars()
+                .take(3)
+                .chain(std::iter::once(' '))
+                .chain(code.chars().skip(3))
+                .collect()
+        } else {
+            code.to_owned()
+        };
+        Text::layout(
+            &text,
+            self.text_speed_ms,
+            TextSize::Middle,
+            self.fonts.middle.as_ref(),
+        )
+    }
+
+    /// The number laid out with the runs of its characters' cells. Large digits are tall: a
+    /// number too wide for one Large line is laid out again in the Middle raster (it may still
+    /// end a marquee). Small's raster is of another height, so its digits come out X11, as
+    /// with the own text.
+    fn lay_number_runs(&self, text: &str) -> Option<LaidNumber> {
+        if self.rest.size == Size::Large {
+            let laid = layout_runs(
+                text,
+                self.text_speed_ms,
+                TextSize::Large,
+                self.fonts.large.as_ref(),
+            );
+            match laid {
+                Some((t, _)) if t.moves() => {
+                    return layout_runs(
+                        text,
+                        self.text_speed_ms,
+                        TextSize::Middle,
+                        self.fonts.middle.as_ref(),
+                    );
+                }
+                other => return other,
+            }
+        }
+        layout_runs(
+            text,
+            self.text_speed_ms,
+            TextSize::Middle,
+            self.fonts.get(self.rest.size),
+        )
+    }
+
     /// Lay both texts anew by their raw strings after a speed or size change, keeping when each
     /// began — except the own text's pass, which starts over when the text becomes a marquee;
     /// a text layer's one pass is recounted at the new layout. An expired layer is left as it
@@ -755,6 +911,18 @@ impl Screen<'_> {
             &self.overlay,
             Some(o) if now < o.until_ms && matches!(o.shown, Shown::Face(_))
         )
+    }
+
+    /// The answer's number layer is up — a roll through its phases, or a marquee — with every
+    /// face but `Off`, where numbers are not shown, as upstream's.
+    fn number_on_screen(&self) -> bool {
+        self.number.is_some() && self.rest.face != Face::Off
+    }
+
+    /// The screen is taken by our own layer: the pairing code, a number on screen, or a voice
+    /// film.
+    fn taken(&self) -> bool {
+        self.code.is_some() || self.number_on_screen() || self.voice.film().is_some()
     }
 
     /// The rest picture right now and when it changes next: a timer's countdown, then the
@@ -833,10 +1001,10 @@ impl Screen<'_> {
         (frame, until)
     }
 
-    /// The picture's source changed: show it now — the voice layer's frame, or the rest picture
-    /// without music.
+    /// The picture's source changed: show it now — the voice layer's frame, the code's or number's
+    /// frame, or the rest picture without music.
     fn picture_changed(&mut self) {
-        if self.voice.film().is_some() || self.source.is_none() {
+        if self.taken() || self.source.is_none() {
             self.keep();
         }
     }
@@ -896,12 +1064,36 @@ impl Screen<'_> {
         }
     }
 
-    /// The picture other than the spectrogram — the voice layer's frame, or the rest picture — and
-    /// how long until it changes. `None`: music without a voice film, `Stock`, or no deadline.
+    /// The picture other than the spectrogram — the voice layer's frame, the code's or number's
+    /// frame, or the rest picture — and how long until it changes. `None`: music without a voice
+    /// film, the code or a number on screen, `Stock`, or no deadline.
     fn keep(&mut self) -> Option<Duration> {
         let now = now_ms(monotonic_ns());
         if self.voice.ended(now) {
             self.voice.clear();
+        }
+        // The roll's exit is over: the layer empties, or a pending number enters at once — before
+        // any layer decides, else the frame the exit ends on would show the rest picture for a
+        // term and `Stock` would be handed to io.sdk and taken back.
+        if let Some(Number::Roll(roll)) = &self.number
+            && roll.over(now)
+        {
+            match self.pending.take() {
+                Some(Some((laid, runs))) => {
+                    self.number = Some(Number::Roll(Box::new(Roll::enters(
+                        laid.at(0).0,
+                        merge(runs),
+                        now,
+                    ))));
+                }
+                _ => self.number = None,
+            }
+        }
+        // The pairing code is the top layer: over the bell, the number, the films, music too.
+        if let Some(code) = self.code.as_ref() {
+            let (f, until) = code.laid.at((now - code.since_ms).max(0) as u64);
+            self.push_frame(now, &f);
+            return Some(Duration::from_millis(until).min(POLL));
         }
         let layer = self.voice_frame(now);
         // The film's files are missing or broken: the layer stays empty, and music or the rest
@@ -909,7 +1101,25 @@ impl Screen<'_> {
         if self.voice.film().is_some() && layer.is_none() {
             self.voice.clear();
         }
-        if let Some((f, until)) = layer {
+        // The timer bell stands over the number; the other films only when no number covers
+        // them.
+        let bell = self.voice.film() == Some(Film::TimerBell);
+        if let Some((f, until)) = layer.filter(|_| bell || !self.number_on_screen()) {
+            self.push_frame(now, &f);
+            return Some(until);
+        }
+        if let Some(number) = self.number.as_ref().filter(|_| self.number_on_screen()) {
+            let (f, until) = match number {
+                Number::Roll(roll) => {
+                    let (f, until) = roll.at(now);
+                    // At rest the frame is fed again every poll, like any still picture.
+                    (f, until.unwrap_or(POLL))
+                }
+                Number::Marquee { laid, since_ms } => {
+                    let (f, until) = laid.at((now - since_ms).max(0) as u64);
+                    (f, Duration::from_millis(until).min(POLL))
+                }
+            };
             self.push_frame(now, &f);
             return Some(until);
         }
@@ -955,8 +1165,25 @@ impl Screen<'_> {
     /// A voice film, a stock smile or the owner's text is running: the picture moves. A shown
     /// face counts while it is on screen, the chosen one the rest of the time. The countdown is
     /// a static picture for the holders, like the blinking colon — a tick over it would flash.
+    /// The pairing code stands still unless its layout ended a marquee.
     fn moving(&self, now_ms: i64) -> bool {
-        if self.voice.film().is_some() {
+        // The code is the top layer: whatever keep() draws, it is the code.
+        if let Some(code) = self.code.as_ref() {
+            return code.laid.moves();
+        }
+        // The bell is drawn over the number, so the picture moves with the film.
+        if self.voice.film() == Some(Film::TimerBell) {
+            return true;
+        }
+        if self.number_on_screen() {
+            return match self.number.as_ref() {
+                Some(Number::Roll(roll)) => roll.moving(now_ms),
+                Some(Number::Marquee { laid, .. }) => laid.moves(),
+                None => false,
+            };
+        }
+        // Past the layers above, `taken` here is only the other voice films.
+        if self.taken() {
             return true;
         }
         if self.source.is_none() && self.timers.pick(now_ms).is_some() {
@@ -1041,8 +1268,8 @@ impl Screen<'_> {
     }
 
     fn draw(&mut self, spectrum: Option<&Spectrum>) {
-        // The voice layer has the screen: the spectrogram goes on when the film is over.
-        if self.voice.film().is_some() {
+        // One of our layers has the screen: the spectrogram goes on when it is gone.
+        if self.taken() {
             return;
         }
         let Some(s) = self.spectrogram.as_mut() else {
@@ -1107,6 +1334,9 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
         rest: Rest::default(),
         overlay: None,
         text: None,
+        code: None,
+        number: None,
+        pending: None,
         text_speed_ms: Rest::default().text_speed_ms,
         text_size: Rest::default().text_size,
         timers: Timers::default(),
