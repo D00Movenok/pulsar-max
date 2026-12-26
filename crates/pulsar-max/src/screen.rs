@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use log::{info, warn};
 use max_core::clock::{Clock, Face, Fonts, blank, colon_on, picture_step_ms, rest, temporary_ms};
-use max_core::clockfont::{Font, Size};
-use max_core::dialog::Ui;
+use max_core::clockfont::{Font, Size, render_time};
+use max_core::dialog::{HaTimerEvent, Ui};
 use max_core::gifanim::{Animation, Reel, SMILE_ROUNDS};
 use max_core::pixelfont::{Text, TextSize, temporary_text_ms};
 use max_core::screen::{FRAME_BYTES, Film, Frame, ScreenOwner, Source, Voice};
 use max_core::spectrogram::{Analyzer, Spectrogram, Spectrum, Style};
 use max_core::spectrum_sync::{MusicChunk, MusicSource, TapFormat};
+use max_core::timers::{GRACE_MS, Timers, countdown, step_ms};
 
 use crate::aaudio::monotonic_ns;
 use crate::sys::{self, FbMap};
@@ -193,6 +194,13 @@ enum Cmd {
     Text(Option<String>),
     TextSpeed(u16),
     TextSize(TextSize),
+    Timer {
+        event: HaTimerEvent,
+        id: String,
+        active: bool,
+        seconds_left: u32,
+    },
+    ClearTimers,
     ShowText {
         text: Option<String>,
         seconds: i32,
@@ -340,6 +348,19 @@ impl ScreenHandle {
         self.send(Cmd::TextSize(size));
     }
 
+    pub fn timer(&self, event: HaTimerEvent, id: &str, active: bool, seconds_left: u32) {
+        self.send(Cmd::Timer {
+            event,
+            id: id.to_owned(),
+            active,
+            seconds_left,
+        });
+    }
+
+    pub fn clear_timers(&self) {
+        self.send(Cmd::ClearTimers);
+    }
+
     pub fn show_text(&self, text: Option<String>, seconds: i32) {
         self.send(Cmd::ShowText { text, seconds });
     }
@@ -470,6 +491,8 @@ struct Screen<'a> {
     text_speed_ms: u16,
     /// The size of the own text and the temporary layer's text.
     text_size: TextSize,
+    /// HA's timers: the map and the pick of the one to count down.
+    timers: Timers,
     /// The stock smile reels: the outer `None` — not loaded yet, the inner — load failed.
     faces: [Option<Option<Reel>>; 3],
     /// When the current face was chosen; a stock face takes its frame from this clock, so a
@@ -599,6 +622,23 @@ impl Screen<'_> {
                 self.text_size = size;
                 self.lay_anew();
             }
+            Cmd::Timer {
+                event,
+                id,
+                active,
+                seconds_left,
+            } => {
+                // The screen thread stamps the event on its own monotonic clock.
+                self.timers
+                    .on(event, &id, active, seconds_left, now_ms(monotonic_ns()));
+                self.picture_changed();
+            }
+            Cmd::ClearTimers => {
+                // HA does not resend running timers after a reconnect: without the drop the
+                // frozen countdown would sit over the clock until the daemon restarts.
+                self.timers.clear();
+                self.picture_changed();
+            }
             Cmd::ShowText { text, seconds } => {
                 let now = now_ms(monotonic_ns());
                 let laid = text.as_ref().and_then(|raw| self.lay(raw));
@@ -717,9 +757,28 @@ impl Screen<'_> {
         )
     }
 
-    /// The rest picture right now and when it changes next: the temporary layer, then the own
-    /// text, then the select's face.
+    /// The rest picture right now and when it changes next: a timer's countdown, then the
+    /// temporary layer, then the own text, then the select's face.
     fn rest_now(&mut self, now: i64) -> (Option<Frame>, Option<Duration>) {
+        // An HA timer's countdown sits above everything of the rest. `keep()` draws the voice
+        // films and the timer bell before it reaches this, and returns earlier under music. In
+        // `Stock` the daemon takes the screen for the countdown as it does for a voice film —
+        // the stock shows its timers over its clock too — and hands it back when the last
+        // timer is gone.
+        if let Some((_, shown)) = self.timers.pick(now) {
+            let (hi, lo) = countdown(shown.left_ms);
+            let frame = match self.fonts.get(self.rest.size) {
+                Some(font) => render_time(font, hi, lo, true, false),
+                None => blank(),
+            };
+            let until = if shown.left_ms > 0 {
+                step_ms(shown.left_ms)
+            } else {
+                // Holding at zero: the rest of the grace is the deadline.
+                u64::try_from(GRACE_MS + shown.left_ms).unwrap_or(0)
+            };
+            return (Some(frame), Some(Duration::from_millis(until)));
+        }
         if let Some(o) = &self.overlay
             && now < o.until_ms
             && let Shown::Text { laid, .. } = &o.shown
@@ -894,10 +953,14 @@ impl Screen<'_> {
     }
 
     /// A voice film, a stock smile or the owner's text is running: the picture moves. A shown
-    /// face counts while it is on screen, the chosen one the rest of the time.
+    /// face counts while it is on screen, the chosen one the rest of the time. The countdown is
+    /// a static picture for the holders, like the blinking colon — a tick over it would flash.
     fn moving(&self, now_ms: i64) -> bool {
         if self.voice.film().is_some() {
             return true;
+        }
+        if self.source.is_none() && self.timers.pick(now_ms).is_some() {
+            return false;
         }
         if let Some(o) = self.overlay.as_ref().filter(|o| now_ms < o.until_ms) {
             match &o.shown {
@@ -1046,6 +1109,7 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
         text: None,
         text_speed_ms: Rest::default().text_speed_ms,
         text_size: Rest::default().text_size,
+        timers: Timers::default(),
         faces: [None, None, None],
         rest_since_ms: 0,
         // `vec![None; Film::COUNT]` needs `Clone`, which `Loaded` is not.

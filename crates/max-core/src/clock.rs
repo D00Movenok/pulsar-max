@@ -119,6 +119,8 @@ pub struct Clock {
     pub text_speed_ms: u16,
     /// The size of the owner's text on the screen.
     pub text_size: TextSize,
+    /// The size of the clock raster for the timer countdown.
+    pub size: Size,
 }
 
 impl Default for Clock {
@@ -129,6 +131,7 @@ impl Default for Clock {
             format: Format::H24,
             text_speed_ms: 400,
             text_size: TextSize::Middle,
+            size: Size::Middle,
         }
     }
 }

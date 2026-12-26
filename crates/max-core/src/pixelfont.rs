@@ -528,9 +528,9 @@ mod tests {
     /// the oracle of the pixel tests. Middle: eight rows; Large: ten.
     const MIDDLE: [(char, &[&str]); 9] = [
         (
-            'Г',
+            'М',
             &[
-                "####", "#...", "#...", "#...", "#...", "#...", "#...", "....",
+                "#..#", "####", "####", "#..#", "#..#", "#..#", "#..#", "....",
             ],
         ),
         (
@@ -546,9 +546,9 @@ mod tests {
             ],
         ),
         (
-            'Д',
+            'К',
             &[
-                "..##", ".#.#", ".#.#", ".#.#", ".#.#", ".#.#", "####", "#..#",
+                "#..#", "#.#.", "##..", "##..", "##..", "#.#.", "#..#", "....",
             ],
         ),
         (
@@ -615,16 +615,16 @@ mod tests {
             ],
         ),
         (
-            'Д',
+            'К',
             &[
-                "...##", "...##", ".##.#", ".#..#", ".#..#", ".#..#", ".#..#", ".#..#", "#####",
-                "#...#",
+                "#...#", "#...#", "#..#.", "###..", "##...", "###..", "#..#.", "#..#.", "#...#",
+                ".....",
             ],
         ),
         (
-            'А',
+            'М',
             &[
-                ".###.", ".###.", "#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",
+                "#...#", "#...#", "#####", "#####", "#...#", "#...#", "#...#", "#...#", "#...#",
                 ".....",
             ],
         ),
@@ -992,14 +992,14 @@ mod tests {
     #[test]
     fn the_letters_are_thin_cells_as_tall_as_the_digits() {
         assert_eq!(
-            Text::layout("ГОЙДА", 400, TextSize::Middle, None)
+            Text::layout("МОЙКА", 400, TextSize::Middle, None)
                 .unwrap()
                 .at(0)
                 .0,
             drawn(
                 &MIDDLE,
                 4,
-                &[('Г', 0), ('О', 5), ('Й', 10), ('Д', 16), ('А', 21)]
+                &[('М', 0), ('О', 5), ('Й', 10), ('К', 16), ('А', 21)]
             )
         );
         // One line in Large, 23 pixels at x 1, the cells in the rows 3–12.
@@ -1103,21 +1103,21 @@ mod tests {
 
     #[test]
     fn a_marquee_runs_on_the_new_cells() {
-        // «ГОЙДА» in Large is 29 columns — a marquee of 29 + 50 = 79 steps; at step 25 its first
+        // «МОЙКА» in Large is 29 columns — a marquee of 29 + 50 = 79 steps; at step 25 its first
         // 25 columns fill the screen from the left edge, from step 54 it is gone.
-        let t = Text::layout("ГОЙДА", 400, TextSize::Large, None).unwrap();
+        let t = Text::layout("МОЙКА", 400, TextSize::Large, None).unwrap();
         let Text::Scroll(s) = &t else {
             panic!("a marquee");
         };
         assert_eq!(s.pass_ms(), 400 * 79);
         assert_eq!(
             t.at(400 * 25).0,
-            strip(&columns("ГОЙДА", TextSize::Large), 0, TextSize::Large)
+            strip(&columns("МОЙКА", TextSize::Large), 0, TextSize::Large)
         );
         assert_eq!(t.at(400 * 78).0, [0; FRAME_BYTES], "gone to the left");
         // In Middle the same word is still one line.
         assert!(matches!(
-            Text::layout("ГОЙДА", 400, TextSize::Middle, None),
+            Text::layout("МОЙКА", 400, TextSize::Middle, None),
             Some(Text::Still(_))
         ));
     }

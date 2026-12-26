@@ -389,7 +389,14 @@ impl Controller {
                 info!("api: client {client_info}");
                 self.publish_all();
             }
-            ApiEvent::ClientDisconnected | ApiEvent::VoiceSubscribed(false) => {
+            ApiEvent::ClientDisconnected => {
+                self.dialog.on_link_lost(&mut self.fx);
+                // HA does not resend its timers after a reconnect: the mirror drops them.
+                if let Some(s) = &self.fx.screen {
+                    s.clear_timers();
+                }
+            }
+            ApiEvent::VoiceSubscribed(false) => {
                 self.dialog.on_link_lost(&mut self.fx);
             }
             ApiEvent::VoiceSubscribed(true) => {}
@@ -407,6 +414,10 @@ impl Controller {
             ApiEvent::Select(SelectId::ClockFace, v) => {
                 if let Some(face) = Face::parse(&v) {
                     self.settings.clock.face = face;
+                    // The countdown and the time render in the size of the chosen face.
+                    if let Some(size) = face.size() {
+                        self.settings.clock.size = size;
+                    }
                     self.store_settings();
                     self.apply_clock();
                 }
@@ -527,6 +538,9 @@ impl Controller {
                     TimerEvent::Finished => HaTimerEvent::Finished,
                 };
                 self.dialog.on_ha_timer(ev, &mut self.fx);
+                if let Some(s) = &self.fx.screen {
+                    s.timer(ev, &t.id, t.is_active, t.seconds_left);
+                }
             }
             ApiEvent::Restart => return Flow::Exit,
             // v0.9.0 holds HA's wake-word read until it is answered; the station has one model, always active.

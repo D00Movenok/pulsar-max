@@ -2,6 +2,7 @@
 //! read each other's file.
 
 use crate::clock::{Clock, Face, Format};
+use crate::clockfont::Size;
 use crate::dialog::FOLLOWUP_DURATION_MAX_S;
 use crate::pixelfont::{TextSize, scroll_ms};
 use crate::screen::Viz;
@@ -58,6 +59,8 @@ impl Settings {
 
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
+        // A previous build wrote no clock_size key: the countdown takes the selected face's size.
+        let mut clock_size_read = false;
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -91,9 +94,18 @@ impl Settings {
                 "clock_text_size" => {
                     s.clock.text_size = TextSize::parse(value).unwrap_or(s.clock.text_size);
                 }
+                "clock_size" => {
+                    clock_size_read = true;
+                    s.clock.size = Size::parse(value).unwrap_or(s.clock.size);
+                }
                 "tz" => s.tz = value.to_string(),
                 _ => {}
             }
+        }
+        // Without the key the countdown takes the selected face's size, so a conf from a
+        // previous build with clock_face=Large gives a large countdown at once.
+        if !clock_size_read && let Some(size) = s.clock.face.size() {
+            s.clock.size = size;
         }
         s
     }
@@ -102,7 +114,8 @@ impl Settings {
         format!(
             "music_viz={}\nvoice_indication={}\nwake_sound={}\nmic_gain_db={}\n\
              followup_duration_s={}\ncommand_start_offset_ms={}\nclock_face={}\n\
-             colon_blink={}\nclock_format={}\ntz={}\nclock_text_speed={}\nclock_text_size={}\n",
+             colon_blink={}\nclock_format={}\ntz={}\nclock_text_speed={}\nclock_text_size={}\n\
+             clock_size={}\n",
             self.viz.label(),
             u8::from(self.voice_indication),
             u8::from(self.wake_sound),
@@ -115,6 +128,7 @@ impl Settings {
             self.tz,
             self.clock.text_speed_ms,
             self.clock.text_size.label(),
+            self.clock.size.label(),
         )
     }
 }
@@ -411,6 +425,35 @@ mod tests {
             Settings::parse("clock_text_size=Large\n")
                 .serialize()
                 .contains("clock_text_size=Large\n"),
+        );
+        assert_eq!(
+            Settings::parse("clock_size=Large\n").clock.size,
+            Size::Large
+        );
+        assert_eq!(
+            Settings::parse("clock_size=Huge\n").clock.size,
+            Size::Middle
+        );
+        assert!(
+            Settings::parse("clock_size=Small\n")
+                .serialize()
+                .contains("clock_size=Small\n"),
+        );
+        // A conf without the key takes the selected face's size, when it has one.
+        assert_eq!(
+            Settings::parse("clock_face=Large\n").clock.size,
+            Size::Large
+        );
+        assert_eq!(
+            Settings::parse("clock_face=Smile\n").clock.size,
+            Size::Middle
+        );
+        // A bad value keeps the size: the face's size is not applied over an explicit one.
+        assert_eq!(
+            Settings::parse("clock_face=Large\nclock_size=Huge\n")
+                .clock
+                .size,
+            Size::Middle
         );
     }
 

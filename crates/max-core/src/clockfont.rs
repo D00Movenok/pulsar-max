@@ -14,6 +14,23 @@ pub enum Size {
 }
 
 impl Size {
+    pub fn label(self) -> &'static str {
+        match self {
+            Size::Large => "Large",
+            Size::Middle => "Middle",
+            Size::Small => "Small",
+        }
+    }
+
+    pub fn parse(label: &str) -> Option<Size> {
+        match label {
+            "Large" => Some(Size::Large),
+            "Middle" => Some(Size::Middle),
+            "Small" => Some(Size::Small),
+            _ => None,
+        }
+    }
+
     pub fn file(self) -> &'static str {
         match self {
             Size::Large => "clock_large.gif",
