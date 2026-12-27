@@ -7,9 +7,39 @@ use crate::dialog::FOLLOWUP_DURATION_MAX_S;
 use crate::pixelfont::{TextSize, scroll_ms};
 use crate::screen::Viz;
 
+/// The lamp from Home Assistant, persisted under upstream's key names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Light {
+    pub on: bool,
+    /// Percent 0–100.
+    pub brightness: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    /// Empty: solid colour.
+    pub effect: String,
+}
+
+impl Default for Light {
+    fn default() -> Self {
+        // First switch-on after an update: off, so the ring rests dark as the stock leaves it.
+        Self {
+            on: false,
+            brightness: 100,
+            r: 255,
+            g: 255,
+            b: 255,
+            effect: String::new(),
+        }
+    }
+}
+
 /// At 1-2 m `vqe_0` speech sits near -62 dBFS (docs/max.md, "Звук"); with 24 dB faster-whisper
 /// (large-v3) dropped such requests as silence, with 36 dB it heard them.
 pub const DEFAULT_MIC_GAIN_DB: u32 = 36;
+/// Hundredths of the LED speed: 0.25–4 as HA sends it.
+pub const LED_SPEED_MIN: u16 = 25;
+pub const LED_SPEED_MAX: u16 = 400;
 pub const MIC_GAIN_MAX_DB: u32 = 40;
 pub const DEFAULT_FOLLOWUP_S: u32 = 10;
 pub const COMMAND_OFFSET_MIN_MS: i32 = -100;
@@ -30,6 +60,9 @@ pub struct Settings {
     pub clock: Clock,
     /// Empty: no time zone set.
     pub tz: String,
+    pub light: Light,
+    /// Hundredths (25..=400), so `Settings` stays `Eq`.
+    pub led_speed: u16,
 }
 
 impl Default for Settings {
@@ -43,6 +76,8 @@ impl Default for Settings {
             command_offset_ms: 0,
             clock: Clock::default(),
             tz: String::new(),
+            light: Light::default(),
+            led_speed: 100,
         }
     }
 }
@@ -102,6 +137,23 @@ impl Settings {
                     s.clock.spoken_numbers = flag(value).unwrap_or(s.clock.spoken_numbers);
                 }
                 "tz" => s.tz = value.to_string(),
+                "light_on" => s.light.on = flag(value).unwrap_or(s.light.on),
+                "light_brightness" => {
+                    s.light.brightness = num()
+                        .and_then(light_brightness)
+                        .unwrap_or(s.light.brightness);
+                }
+                "light_r" => s.light.r = num().and_then(color_byte).unwrap_or(s.light.r),
+                "light_g" => s.light.g = num().and_then(color_byte).unwrap_or(s.light.g),
+                "light_b" => s.light.b = num().and_then(color_byte).unwrap_or(s.light.b),
+                "light_effect" => s.light.effect = value.to_string(),
+                "led_speed" => {
+                    s.led_speed = value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|v| (LED_SPEED_MIN..=LED_SPEED_MAX).contains(v))
+                        .unwrap_or(s.led_speed);
+                }
                 _ => {}
             }
         }
@@ -118,7 +170,8 @@ impl Settings {
             "music_viz={}\nvoice_indication={}\nwake_sound={}\nmic_gain_db={}\n\
              followup_duration_s={}\ncommand_start_offset_ms={}\nclock_face={}\n\
              colon_blink={}\nclock_format={}\ntz={}\nclock_text_speed={}\nclock_text_size={}\n\
-             clock_size={}\nclock_spoken_numbers={}\n",
+             clock_size={}\nclock_spoken_numbers={}\nlight_on={}\nlight_brightness={}\n\
+             light_r={}\nlight_g={}\nlight_b={}\nlight_effect={}\nled_speed={}\n",
             self.viz.label(),
             u8::from(self.voice_indication),
             u8::from(self.wake_sound),
@@ -133,6 +186,13 @@ impl Settings {
             self.clock.text_size.label(),
             self.clock.size.label(),
             u8::from(self.clock.spoken_numbers),
+            u8::from(self.light.on),
+            self.light.brightness,
+            self.light.r,
+            self.light.g,
+            self.light.b,
+            self.light.effect,
+            self.led_speed,
         )
     }
 }
@@ -202,6 +262,14 @@ pub fn command_offset_ms(v: f32) -> Option<i32> {
     })
 }
 
+pub fn light_brightness(v: f32) -> Option<u8> {
+    v.is_finite().then(|| v.round().clamp(0.0, 100.0) as u8)
+}
+
+fn color_byte(v: f32) -> Option<u8> {
+    v.is_finite().then(|| v.round().clamp(0.0, 255.0) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +288,15 @@ mod tests {
                 ..Clock::default()
             },
             tz: String::new(),
+            light: Light {
+                on: true,
+                brightness: 60,
+                r: 10,
+                g: 20,
+                b: 30,
+                effect: "Rainbow".to_string(),
+            },
+            led_speed: 250,
         }
     }
 
@@ -242,6 +319,18 @@ mod tests {
             (d.mic_gain_db, d.followup_s, d.command_offset_ms),
             (36, 10, 0)
         );
+        assert_eq!(
+            d.light,
+            Light {
+                on: false,
+                brightness: 100,
+                r: 255,
+                g: 255,
+                b: 255,
+                effect: String::new(),
+            }
+        );
+        assert_eq!(d.led_speed, 100);
     }
 
     #[test]
@@ -268,10 +357,43 @@ mod tests {
     #[test]
     fn unknown_keys_are_skipped() {
         let text = format!(
-            "from_a_newer_build=7\n{}led_speed=2\n",
+            "from_a_newer_build=7\nring_pixels=24\n{}",
             custom().serialize()
         );
         assert_eq!(Settings::parse(&text), custom());
+    }
+
+    #[test]
+    fn light_and_speed_keys_round_trip_bad_values_default() {
+        let s = Settings {
+            light: Light {
+                on: true,
+                brightness: 60,
+                r: 1,
+                g: 2,
+                b: 3,
+                effect: "Rainbow".to_string(),
+            },
+            led_speed: LED_SPEED_MAX,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::parse(&s.serialize()), s);
+        let text = "light_on=yes\nlight_brightness=300\nlight_r=x\nlight_g=nan\nlight_b=inf\n\
+                    led_speed=24\nled_speed=401\nled_speed=2\nled_speed=abc\n";
+        assert_eq!(Settings::parse(text), Settings::default());
+        let (s, err) = Settings::from_read(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert_eq!(
+            (s.light, s.led_speed, err.is_none()),
+            (Light::default(), 100, true)
+        );
+        assert!(
+            Settings::default().serialize().contains(
+                "light_on=0\nlight_brightness=100\nlight_r=255\nlight_g=255\n\
+                 light_b=255\nlight_effect=\nled_speed=100\n"
+            ),
+            "{}",
+            Settings::default().serialize()
+        );
     }
 
     #[test]

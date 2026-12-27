@@ -2,6 +2,7 @@
 //! logic has to be tested on the host.
 #![forbid(unsafe_code)]
 
+pub mod ambient;
 pub mod audio;
 pub mod backoff;
 pub mod clock;
@@ -13,11 +14,14 @@ pub mod gifanim;
 pub mod identity;
 pub mod inflight;
 pub mod input;
+pub mod led_fx;
 pub mod ledpattern;
+pub mod leds;
 pub mod lux;
 pub mod media;
 pub mod mic;
 pub mod music_out;
+pub mod music_spectrum;
 pub mod package;
 pub mod pcm;
 pub mod pixelfont;

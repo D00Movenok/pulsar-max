@@ -17,6 +17,7 @@ use max_core::spectrum_sync::{MusicChunk, MusicSource, TapFormat};
 use max_core::timers::{GRACE_MS, Timers, countdown, step_ms};
 
 use crate::aaudio::monotonic_ns;
+use crate::ring::RingTx;
 use crate::sys::{self, FbMap};
 
 const FB_NAME: &str = "YNDX LED screen";
@@ -25,7 +26,8 @@ const SETTLE_NS: i64 = 200_000;
 const PUSH_NS: i64 = 3_500_000;
 /// ~0.6 s of the capture's 20 ms chunks.
 const QUEUE_CHUNKS: usize = 32;
-const SPEAKER_RATE: u32 = 48_000;
+/// The speaker reference rate; the ring thread's music feed uses the same.
+pub(crate) const SPEAKER_RATE: u32 = 48_000;
 const POLL: Duration = Duration::from_millis(100);
 /// A clock hunt lasts seconds; between its slices the run loop serves the audio feeds.
 const GUARD_SLICE_NS: i64 = 10_000_000;
@@ -230,7 +232,9 @@ enum Cmd {
     ForeignDraw,
 }
 
-enum Audio {
+/// A chunk of audio for the spectrogram; the ring thread gets the same items, moved.
+#[derive(Debug)]
+pub(crate) enum Audio {
     Speaker(Vec<i16>),
     Music(MusicChunk),
 }
@@ -311,7 +315,7 @@ pub fn feeds() -> (ReferenceFeed, MusicTap, Inputs) {
     (reference, tap, Inputs { rx, speaker, music })
 }
 
-pub fn spawn(inputs: Inputs) -> Option<ScreenHandle> {
+pub fn spawn(inputs: Inputs, ring: Option<RingTx>) -> Option<ScreenHandle> {
     let path = crate::ring::find_framebuffer(FB_NAME)?;
     let fb = match FbMap::open(&path, FRAME_BYTES) {
         Ok(f) => f,
@@ -325,7 +329,7 @@ pub fn spawn(inputs: Inputs) -> Option<ScreenHandle> {
     let (tx, rx) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("screen".into())
-        .spawn(move || run(fb, holder, &rx, &inputs, fonts))
+        .spawn(move || run(fb, holder, &rx, &inputs, fonts, ring))
         .map_err(|e| warn!("screen: thread: {e}"))
         .ok()?;
     info!("screen: {}", path.display());
@@ -546,6 +550,8 @@ struct Screen<'a> {
     voice: Voice,
     /// The computed idle picture; `None` — Stock, io.sdk draws its own clock.
     idle: Option<Frame>,
+    /// The audio the ring thread also wants, forwarded after our own use.
+    ring_tx: Option<RingTx>,
 }
 
 impl Screen<'_> {
@@ -1284,24 +1290,28 @@ impl Screen<'_> {
     }
 
     fn audio(&mut self, audio: Audio) {
-        match (audio, self.source) {
+        match (&audio, self.source) {
             (Audio::Speaker(chunk), Some(Source::Speaker)) => {
                 let mut spectra = std::mem::take(&mut self.spectra);
                 spectra.clear();
-                self.speaker.push(&chunk, &mut spectra);
+                self.speaker.push(chunk, &mut spectra);
                 for (_, s) in &spectra {
                     self.draw(Some(s));
                 }
                 self.spectra = spectra;
             }
             (Audio::Music(chunk), Some(Source::Sendspin)) => {
-                let kept = self.music.push(&chunk);
+                let kept = self.music.push(chunk);
                 if !kept && !self.overflow_logged {
                     warn!("screen: spectrum queue overflow");
                 }
                 self.overflow_logged = !kept;
             }
             _ => {}
+        }
+        // The ring draws the same sound; the unbounded channel never blocks this thread.
+        if let Some(tx) = &self.ring_tx {
+            tx.audio(audio);
         }
     }
 
@@ -1311,7 +1321,14 @@ impl Screen<'_> {
     }
 }
 
-fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inputs, fonts: Fonts) {
+fn run(
+    fb: FbMap,
+    holder: Option<LockHolder>,
+    cmds: &Receiver<Cmd>,
+    inputs: &Inputs,
+    fonts: Fonts,
+    ring_tx: Option<RingTx>,
+) {
     // A preempted guard lets the lock holder's next pan push io.sdk's clock itself.
     if let Err(e) = crate::sys::realtime_lowest() {
         warn!("screen: priority: {e}");
@@ -1346,6 +1363,7 @@ fn run(fb: FbMap, holder: Option<LockHolder>, cmds: &Receiver<Cmd>, inputs: &Inp
         films: (0..Film::COUNT).map(|_| None).collect(),
         voice: Voice::default(),
         idle: None,
+        ring_tx,
     };
     let mut audio_open = true;
     // 0 — recalculate now.

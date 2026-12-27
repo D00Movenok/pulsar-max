@@ -197,6 +197,10 @@ async fn run(data_dir: &Path) -> u8 {
             .collect(),
         active_wake_words: wake_ids.clone(),
         music_styles: Viz::all().map(|v| v.label().to_owned()).collect(),
+        light_effects: max_core::led_fx::effect_names()
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect(),
         has_clock: true,
         clock_faces: Face::all().map(|f| f.label().to_owned()).collect(),
         clock_formats: Format::all().map(|f| f.label().to_owned()).collect(),
@@ -293,11 +297,11 @@ async fn run(data_dir: &Path) -> u8 {
             (None, None, rx, Some(tx))
         }
     };
-    let screen = screen::spawn(screen_inputs);
+    let ring = ring::spawn();
+    let screen = screen::spawn(screen_inputs, ring.as_ref().and_then(|r| r.tx()));
     let screen_feed = screen.as_ref().map(|_| reference_feed);
     let (capture, mut audio) = capture::spawn(dex, wake_audio, screen_feed);
     let (_input, mut keys) = input::spawn();
-    let ring = ring::spawn();
     let mut ctl = Controller::new(api, player, mdns, sounds, wake, ring, sendspin, settings);
     ctl.set_screen(screen);
     for ev in early_player {

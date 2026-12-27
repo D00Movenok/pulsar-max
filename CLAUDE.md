@@ -142,11 +142,39 @@ and restore it as above.
   pulsar's command rules are `max-core/src/commands.rs` and `Dialog::command`; `music_ops` turns
   a `MusicAction` (`Effects::music`) into player, Sendspin and volume operations that the controller
   only executes.
-- **Ring.** `max-core/src/ledpattern.rs` plays io.sdk's own `.led` patterns (format and player
+- **Ring.** `max-core/src/led_fx.rs`, `ambient.rs` and `music_spectrum.rs` are ported from
+  upstream pulsar v0.9.0 with the rule: code as upstream, golden frames bit-exact, `mul_add` kept —
+  `led_fx.rs` the ring and panel effects and the music styles, `ambient.rs` the `AmbientDimmer`
+  (light sensor reading every 2 s; dims only the pulsar layers, never the stock templates),
+  `music_spectrum.rs` the `SpectrumAnalyzer`, `MusicFrame` and `MusicFeed`. `max-core/src/leds.rs`
+  holds the layers pulsar renders — the temporary show, the lamp, the music — with upstream's
+  arithmetic (band peaks hold/release 250 ms, beat flash 150 ms, the Random cycle 30 s per style by
+  the wall clock with a 1 s crossfade, `to_px`: gamma 2, the dim factor with the ring's floor 0.3,
+  the 80 % cap). `max-core/src/ledpattern.rs` plays io.sdk's own `.led` patterns (format and player
   reverse-engineered, references in `probes/ledpattern/`), read in place from io.sdk's
-  `ledpatterns/` dir; `max-core/src/ring.rs` maps the dialog's `Ui` states to them as stock does and
-  schedules output (`Output::step`); `crates/pulsar-max/src/ring.rs` only writes fb5 (bytes B, G, R)
-  and waits. io.sdk still draws the knob volume on the ring: the daemon reads the knob ungrabbed
+  `ledpatterns/` dir; `max-core/src/ring.rs` maps the dialog's `Ui` states to them as stock does
+  and schedules output (`Output::step`) — the pulsar layers composed under the stock's voice
+  templates and over the idle black: stock patterns stay byte-exact and instant (entering one is
+  instant too), entering a pulsar layer and changing between pulsar layers fades 250 ms smoothstep
+  in the output bytes, the lamp changes over its command's `transition_ms` (0 — at once), after an
+  io.sdk pause the frame returns at once and the compositor clock advanced by at most 100 ms,
+  frames go out every 33 ms while something animates, and the black frame is written up to three
+  times 200 ms apart (the driver loses a single write at times — the red stripe after unmuting the
+  microphones and the violet one after an answer stayed lit for that reason); the microphone
+  overlay of either toggle (960 ms: the stock's red stripe on mute, black on unmute) hides the lamp
+  too. `crates/pulsar-max/src/ring.rs` writes fb5
+  (bytes B, G, R) and runs the two `MusicFeed`s (speaker reference, Sendspin PCM) on a play-time
+  queue fed by the screen thread's forwarded audio items: Sendspin frames apply when their sound
+  plays (the chunk's play time plus 32 ms per frame) and drop when more than 600 ms late, the
+  speaker reference applies at once, and Sendspin wins while it keeps coming (500 ms); `MusicFeed`
+  brings any stream to the analyzer's 16 kHz — multiples of 16 kHz through upstream's own path
+  bit-identically, other rates such as Music Assistant's 44.1 kHz by linear interpolation with an
+  integer phase (sounds above 8 kHz of a 44.1 kHz stream fold into the upper bands). The lamp
+  writes overwrite io.sdk's own ring animations except the knob's volume (the 1.2 s pause), and a
+  lamp switched off while a stock pattern shows goes dark at once when the pattern ends. The
+  light/speed settings persist under upstream's names in `settings.conf` (`light_on`,
+  `light_brightness` in percent, `light_r`, `light_g`, `light_b`, `light_effect`, `led_speed` in
+  hundredths). io.sdk still draws the knob volume on the ring: the daemon reads the knob ungrabbed
   and leaves the ring to io.sdk for 1.2 s.
 - **Buttons.** `crates/pulsar-max/src/input.rs` EVIOCGRABs `gpio_keypad` (io.sdk would answer the
   action button too); `max-core/src/input.rs` decodes events and classifies presses (pulsar-hw
@@ -160,8 +188,9 @@ and restore it as above.
   io.sdk keeps drawing the clock into `fb4` and holds `fb5`, evdev devices and `/dev/lp_uart`.
 - **Screen.** During music the daemon draws io.sdk's own spectrogram styles on `fb4`
   (`max-core/src/spectrogram.rs`) from Sendspin frames at their playback time (Music Assistant) or
-  the speaker reference (capture channels 13-14, HA media), sharing the screen with io.sdk's clock
-  and animations through a `mmap` of `fb4` (`max-core/src/screen.rs`); io.sdk rewrites the clock
+  the speaker reference (capture channels 13-14, HA media), both forwarded to the ring thread after
+  the screen's own use, sharing the screen with io.sdk's clock and animations through a `mmap` of
+  `fb4` (`max-core/src/screen.rs`); io.sdk rewrites the clock
   every second, so the daemon holds the fb lock with back-to-back pans while a rewrite is due and
   puts its frame back before io.sdk's pan runs (docs/architecture.md, "Экран"). On a known grid
    the holders hold the lock only around io.sdk's due tick (`ScreenOwner::clock_tick_ms`: from

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use log::{debug, info, warn};
+use max_core::ambient::AmbientDimmer;
 use max_core::audio::{SentAudio, apply_gain, gain_from_db};
 use max_core::clock::{Face, Format};
 use max_core::commands::{
@@ -8,6 +9,7 @@ use max_core::commands::{
 };
 use max_core::dialog::{Channel, Dialog, Effects, HaTimerEvent, PlayId, Sounds, Timer, Ui, Va};
 use max_core::input::{InputAction, Keypad, Press, knob_turn};
+use max_core::leds::parse_led_color;
 use max_core::lux::should_publish;
 use max_core::media::{self, HaVolumeEcho, MediaAction, MediaCmd, MediaRequest, Shown, VolumeSync};
 use max_core::mic::Mics;
@@ -15,12 +17,12 @@ use max_core::pixelfont::{TextSize, scroll_ms};
 use max_core::player_proto::{PlayState, PlayerEvent};
 use max_core::preroll::{self, Preroll};
 use max_core::screen::{ScreenChoice, ScreenCmd, Viz, playback_started, screen_source};
-use max_core::settings::{self, Settings};
+use max_core::settings::{self, Light, Settings};
 use pulsar_core::Timers;
 use pulsar_esphome::{
-    ActionId, AnnounceRequest, ApiEvent, ApiHandle, BinarySensorId, EventId, MediaCommand,
-    MediaCommandRequest, MediaState, NumberId, SelectId, SensorId, SwitchId, TextId, TimerEvent,
-    UpdateState, VaEvent,
+    ActionId, AnnounceRequest, ApiEvent, ApiHandle, BinarySensorId, EventId, LightState,
+    MediaCommand, MediaCommandRequest, MediaState, NumberId, SelectId, SensorId, SwitchId, TextId,
+    TimerEvent, UpdateState, VaEvent,
 };
 use pulsar_lan::mdns::MdnsHandle;
 use pulsar_sendspin::{SendspinEvent, SendspinHandle, Transport};
@@ -76,6 +78,8 @@ pub struct Controller {
     start_earcon: Option<String>,
     /// The current «Clock text»: not persisted, republished when HA reconnects.
     clock_text: String,
+    /// The ambient-light dimmer of the ring's pulsar layers.
+    dimmer: AmbientDimmer,
 }
 
 pub struct Fx {
@@ -118,7 +122,7 @@ impl Controller {
         if !settings.wake_sound {
             dialog.set_start_earcon(None);
         }
-        Self {
+        let mut me = Self {
             dialog,
             fx: Fx {
                 api,
@@ -153,12 +157,34 @@ impl Controller {
             lux_published: None,
             start_earcon,
             clock_text: String::new(),
-        }
+            dimmer: AmbientDimmer::default(),
+        };
+        me.apply_ring();
+        me
     }
 
     pub fn set_screen(&mut self, screen: Option<ScreenHandle>) {
         self.fx.screen = screen;
         self.apply_clock();
+    }
+
+    /// The saved lamp, speed and select drive the ring thread at start; the dimmer is at full
+    /// light until the first lux.
+    fn apply_ring(&mut self) {
+        let Some(r) = &self.fx.ring else {
+            return;
+        };
+        let l = &self.settings.light;
+        r.set_light(
+            l.on,
+            [l.r, l.g, l.b],
+            f32::from(l.brightness) / 100.0,
+            &l.effect,
+            0,
+        );
+        r.set_speed(f32::from(self.settings.led_speed) / 100.0);
+        r.set_viz(self.settings.viz);
+        r.set_ambient(self.dimmer.factor());
     }
 
     /// The persisted clock settings drive the screen thread's idle picture.
@@ -178,10 +204,14 @@ impl Controller {
 
     /// `restart`: a new playback began (io.sdk's spectrum start).
     fn update_screen(&mut self, restart: bool) {
+        let source = screen_source(self.fx.music, self.fx.sendspin_streaming());
+        // The ring and the screen take the same sound: the ring stops with the source too.
+        if let Some(r) = &self.fx.ring {
+            r.set_playing(source.is_some());
+        }
         let Some(screen) = &self.fx.screen else {
             return;
         };
-        let source = screen_source(self.fx.music, self.fx.sendspin_streaming());
         match self
             .screen_choice
             .update(self.settings.viz, source, restart, random())
@@ -288,7 +318,16 @@ impl Controller {
         api.publish_number(NumberId::MicGain, s.mic_gain_db as f32);
         api.publish_number(NumberId::FollowupDuration, s.followup_s as f32);
         api.publish_number(NumberId::CommandOffset, s.command_offset_ms as f32);
-        api.publish_number(NumberId::LedSpeed, 1.0);
+        let l = &s.light;
+        api.publish_light(&LightState {
+            on: l.on,
+            brightness: f32::from(l.brightness) / 100.0,
+            r: f32::from(l.r) / 255.0,
+            g: f32::from(l.g) / 255.0,
+            b: f32::from(l.b) / 255.0,
+            effect: l.effect.clone(),
+        });
+        api.publish_number(NumberId::LedSpeed, f32::from(s.led_speed) / 100.0);
         api.publish_select(SelectId::MusicViz, s.viz.label());
         api.publish_select(SelectId::ClockFace, s.clock.face.label());
         api.publish_select(SelectId::ClockFormat, s.clock.format.label());
@@ -511,6 +550,62 @@ impl Controller {
                     s.show_text((!value.is_empty()).then_some(value), seconds);
                 }
             }
+            ApiEvent::Light {
+                state,
+                transition_ms,
+            } => {
+                // The colour bytes as upstream's C++ `uint8_t(x * 255)`; the server echoes the
+                // state itself.
+                let rgb = [
+                    (state.r * 255.0) as u8,
+                    (state.g * 255.0) as u8,
+                    (state.b * 255.0) as u8,
+                ];
+                // The server names no limits for a light effect, and the file takes whole lines:
+                // a name it does not know is stored as none (the ring draws the solid colour).
+                let known = max_core::led_fx::effect_names().contains(&state.effect.as_str());
+                self.settings.light = Light {
+                    on: state.on,
+                    // HA's brightness is 0..1; the settings key is percent 0–100.
+                    brightness: settings::light_brightness(state.brightness * 100.0).unwrap_or(100),
+                    r: rgb[0],
+                    g: rgb[1],
+                    b: rgb[2],
+                    effect: if known {
+                        state.effect.clone()
+                    } else {
+                        String::new()
+                    },
+                };
+                self.store_settings();
+                if let Some(ring) = &self.fx.ring {
+                    ring.set_light(
+                        state.on,
+                        rgb,
+                        state.brightness,
+                        &state.effect,
+                        transition_ms,
+                    );
+                }
+            }
+            ApiEvent::LedShow {
+                effect,
+                color,
+                seconds,
+            } => {
+                // An empty effect with an empty colour takes the running show off.
+                if effect.is_empty() && color.is_empty() {
+                    if let Some(ring) = &self.fx.ring {
+                        ring.clear_temporary();
+                    }
+                } else if let Some(rgb) = parse_led_color(&color) {
+                    if let Some(ring) = &self.fx.ring {
+                        ring.show_temporary(&effect, [rgb.r, rgb.g, rgb.b], seconds);
+                    }
+                } else {
+                    warn!("api: led_show: bad colour {color:?}");
+                }
+            }
             ApiEvent::Time { posix_tz, .. } => {
                 // set_tz writes the environment: only when HA's zone really changes. A line break would
                 // inject keys into settings.conf on the next load.
@@ -529,6 +624,9 @@ impl Controller {
                 if let Some(viz) = Viz::parse(&v) {
                     self.settings.viz = viz;
                     self.store_settings();
+                    if let Some(ring) = &self.fx.ring {
+                        ring.set_viz(viz);
+                    }
                     self.update_screen(false);
                 }
                 self.fx
@@ -617,6 +715,13 @@ impl Controller {
     /// Illuminance from the sensor task, published by pulsar's rule.
     pub fn on_lux(&mut self, v: f32) {
         self.lux = Some(v);
+        // The ring's pulsar layers dim with the room (the floor is the compositor's); the
+        // native templates keep their own brightness.
+        if self.dimmer.update(v)
+            && let Some(ring) = &self.fx.ring
+        {
+            ring.set_ambient(self.dimmer.factor());
+        }
         let now = pulsar_core::now_ms();
         let (last, last_ms) = match self.lux_published {
             Some((l, ms)) => (Some(l), ms),
@@ -747,6 +852,14 @@ impl Controller {
                 self.settings.clock.text_speed_ms = ms;
                 self.apply_clock();
                 self.fx.api.publish_number(id, f32::from(ms));
+            }
+            NumberId::LedSpeed => {
+                let v = v.clamp(0.25, 4.0);
+                self.settings.led_speed = (v * 100.0).round() as u16;
+                if let Some(ring) = &self.fx.ring {
+                    ring.set_speed(v);
+                }
+                self.fx.api.publish_number(id, v);
             }
             NumberId::AssistGain => {
                 // Behavior arrives in project 5; the state stays factual, not an echo.
