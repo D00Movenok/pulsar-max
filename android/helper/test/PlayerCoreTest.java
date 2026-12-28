@@ -31,6 +31,23 @@ final class PlayerCoreTest {
         t.add("completion racing a pause keeps the next url paused", PlayerCoreTest::completionRacingPause);
         t.add("pause, resume, stop without a play are ignored", PlayerCoreTest::idleCommandsAreIgnored);
         t.add("gain persists per channel", PlayerCoreTest::gainPersistsPerChannel);
+        t.add("completion hold", PlayerCoreTest::completionHold);
+        t.add("boost applies to its track", PlayerCoreTest::boostAppliesToItsTrack);
+        t.add("boost applies live", PlayerCoreTest::boostAppliesLive);
+        t.add("a channel gain change keeps the track's boost", PlayerCoreTest::aChannelGainChangeKeepsTheTrackBoost);
+        t.add("boost of another id is ignored", PlayerCoreTest::boostOfAnotherIdIsIgnored);
+        t.add("boost zero changes nothing but is applied", PlayerCoreTest::boostZeroChangesNothingButIsApplied);
+        t.add("boost above zero reaches the backend", PlayerCoreTest::boostAboveZeroReachesTheBackend);
+        t.add("boost failure is logged once per track", PlayerCoreTest::boostFailureIsLoggedOncePerTrack);
+        t.add("boost crosses the urls of one play", PlayerCoreTest::boostCrossesTheUrlsOfOnePlay);
+        t.add("boost plus then minus sets the volume", PlayerCoreTest::boostPlusThenMinusSetsTheVolume);
+        t.add("cue on a busy channel answers done and plays nothing",
+                PlayerCoreTest::cueOnABusyChannelAnswersDoneAndPlaysNothing);
+        t.add("cue on a preparing channel answers done", PlayerCoreTest::cueOnAPreparingChannelAnswersDone);
+        t.add("cue on an idle channel plays", PlayerCoreTest::cueOnAnIdleChannelPlays);
+        t.add("pcm plays through the pcm backend", PlayerCoreTest::pcmPlaysThroughThePcmBackend);
+        t.add("pcm keeps the boost of its track", PlayerCoreTest::pcmKeepsTheBoostOfItsTrack);
+        t.add("pcm replaces the current track", PlayerCoreTest::pcmReplacesTheCurrentTrack);
         t.add("malformed commands are logged and ignored", PlayerCoreTest::malformedCommands);
         t.add("volume command sets and always answers", PlayerCoreTest::volumeCommandSetsAndReports);
         t.add("volume poll reports knob changes", PlayerCoreTest::volumePollReportsKnob);
@@ -298,13 +315,314 @@ final class PlayerCoreTest {
         Tests.eq(NONE, f.log);
     }
 
+    private static void completionHold() {
+        long[] now = {10_000};
+        List<Object[]> queue = new ArrayList<>();
+        PlayerCore.Scheduler scheduler = new PlayerCore.Scheduler() {
+            @Override
+            public void postDelayed(Runnable task, long ms) {
+                queue.add(new Object[] {task, ms});
+            }
+
+            @Override
+            public void remove(Runnable task) {
+                queue.removeIf(entry -> entry[0] == task);
+            }
+        };
+        int[] completions = {0};
+        PlayerCore.Listener listener = new PlayerCore.Listener() {
+            @Override
+            public void prepared() {}
+
+            @Override
+            public void completed() {
+                completions[0]++;
+            }
+
+            @Override
+            public void error(String reason) {}
+        };
+        // A 250 ms sample: this firmware reports completion 12 ms after the start.
+        PlayerCore.CompletionHold h = new PlayerCore.CompletionHold(() -> now[0], scheduler);
+        h.started();
+        now[0] += 12;
+        h.completed(listener, 250);
+        Tests.eq(0, completions[0]);
+        Tests.eq(1, queue.size());
+        Tests.eq(538L, queue.get(0)[1]);
+        now[0] += 526;
+        ((Runnable) queue.get(0)[0]).run();
+        Tests.eq(1, completions[0]);
+        // A track that drained before its completion goes out at once.
+        PlayerCore.CompletionHold d = new PlayerCore.CompletionHold(() -> now[0], scheduler);
+        d.started();
+        now[0] += 1730;
+        d.completed(listener, 1600);
+        Tests.eq(2, completions[0]);
+        Tests.eq(1, queue.size());
+        // HA's streamed answer has no length: it counts as the shortest track that completes early.
+        PlayerCore.CompletionHold u = new PlayerCore.CompletionHold(() -> now[0], scheduler);
+        u.started();
+        now[0] += 12;
+        u.completed(listener, 0);
+        Tests.eq(2, completions[0]);
+        Tests.eq(788L, queue.get(1)[1]);
+        // A pause during the hold ends the track at once.
+        PlayerCore.CompletionHold p = new PlayerCore.CompletionHold(() -> now[0], scheduler);
+        p.started();
+        now[0] += 12;
+        p.completed(listener, 250);
+        p.interrupted(listener);
+        Tests.eq(3, completions[0]);
+        Tests.eq(2, queue.size());
+        // A released hold never fires, even if its task still runs.
+        PlayerCore.CompletionHold r = new PlayerCore.CompletionHold(() -> now[0], scheduler);
+        r.started();
+        now[0] += 12;
+        r.completed(listener, 250);
+        Object[] late = queue.get(2);
+        r.release();
+        Tests.eq(2, queue.size());
+        ((Runnable) late[0]).run();
+        Tests.eq(3, completions[0]);
+    }
+
+    private static void boostAppliesToItsTrack() {
+        Fixture f = Fixture.started();
+        f.send("play\t7\tmusic\tu1");
+        f.send("boost\tmusic\t7\t-600");
+        Tests.eq(Tests.lines("state\tmusic\tloading"), f.take());
+        Tests.eq(Tests.lines("music prepare u1 1.0"), f.takeCalls());
+        f.music.last().prepare();
+        Tests.eq(Tests.lines("state\tmusic\tplaying"), f.take());
+        Tests.eq(Tests.lines("music gain u1 0.5011872", "music boost -600 u1", "music start u1"), f.takeCalls());
+        Tests.check(f.music.last().state == PState.STARTED, "the boosted track plays");
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void boostAppliesLive() {
+        Fixture f = Fixture.started();
+        f.send("play\t7\tmusic\tu1");
+        f.music.last().prepare();
+        Tests.eq(Tests.lines("state\tmusic\tloading", "state\tmusic\tplaying"), f.take());
+        f.takeCalls();
+        f.send("boost\tmusic\t7\t-600");
+        Tests.eq(NONE, f.take());
+        Tests.eq(Tests.lines("music gain u1 0.5011872", "music boost -600 u1"), f.takeCalls());
+        Tests.check(f.music.last().state == PState.STARTED, "the boosted track plays");
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void aChannelGainChangeKeepsTheTrackBoost() {
+        // Mute and unmute resend the channel gain: a boosted track keeps its factor.
+        Fixture f = Fixture.started();
+        f.send("play\t7\tmusic\tu1");
+        f.send("boost\tmusic\t7\t-600");
+        f.music.last().prepare();
+        f.take();
+        f.takeCalls();
+        f.send("gain\tmusic\t0.000");
+        f.send("gain\tmusic\t1.000");
+        Tests.eq(Tests.lines("music gain u1 0.0", "music gain u1 0.5011872"), f.takeCalls());
+    }
+
+    private static void boostFailureIsLoggedOncePerTrack() {
+        // No effects module: the track goes on with its volume and without the plus.
+        Fixture f = Fixture.started();
+        f.send("play\t7\tmusic\tu1");
+        f.send("boost\tmusic\t7\t1200");
+        f.music.last().failBoost = new IllegalStateException("effect not initialized");
+        f.music.last().prepare();
+        Tests.eq(Tests.lines("state\tmusic\tloading", "state\tmusic\tplaying"), f.take());
+        Tests.eq(Tests.lines("music prepare u1 1.0", "music gain u1 1.0", "music start u1"),
+                f.takeCalls());
+        f.send("boost\tmusic\t7\t1200");
+        Tests.eq(Tests.lines("music gain u1 1.0"), f.takeCalls());
+        Tests.check(f.music.last().state == PState.STARTED, "the track plays without the plus");
+        Tests.eq(Tests.lines("music: boost: java.lang.IllegalStateException: effect not initialized"),
+                f.log);
+    }
+
+    private static void boostCrossesTheUrlsOfOnePlay() {
+        Fixture f = Fixture.started();
+        f.send("play\t7\tmusic\tu1\tu2");
+        f.send("boost\tmusic\t7\t-600");
+        f.music.last().prepare();
+        Tests.eq(Tests.lines("state\tmusic\tloading", "state\tmusic\tplaying"), f.take());
+        f.takeCalls();
+        f.music.last().complete();
+        Tests.eq(Tests.lines("state\tmusic\tloading"), f.take());
+        f.takeCalls();
+        f.music.last().prepare();
+        Tests.eq(Tests.lines("state\tmusic\tplaying"), f.take());
+        Tests.eq(Tests.lines("music gain u2 0.5011872", "music boost -600 u2", "music start u2"),
+                f.takeCalls());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void boostPlusThenMinusSetsTheVolume() {
+        Fixture f = Fixture.started();
+        f.send("play\t7\tmusic\tu1");
+        f.music.last().prepare();
+        f.take();
+        f.takeCalls();
+        f.send("boost\tmusic\t7\t600");
+        Tests.eq(Tests.lines("music gain u1 1.0", "music boost 600 u1"), f.takeCalls());
+        f.send("boost\tmusic\t7\t-600");
+        // A non-positive boost reaches the backend too.
+        Tests.eq(Tests.lines("music gain u1 0.5011872", "music boost -600 u1"), f.takeCalls());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void boostOfAnotherIdIsIgnored() {
+        Fixture f = Fixture.started();
+        f.send("play\t7\tmusic\tu1");
+        f.music.last().prepare();
+        f.take();
+        f.takeCalls();
+        f.send("play\t8\tmusic\tu2");
+        f.send("boost\tmusic\t7\t-600");
+        Tests.eq(Tests.lines("done\t7\t0", "state\tmusic\tloading"), f.take());
+        Tests.eq(Tests.lines("music release u1", "music prepare u2 1.0"), f.takeCalls());
+        f.music.last().prepare();
+        Tests.eq(Tests.lines("state\tmusic\tplaying"), f.take());
+        Tests.eq(Tests.lines("music start u2"), f.takeCalls());
+        f.music.last().complete();
+        Tests.eq(Tests.lines("done\t8\t1", "state\tmusic\tidle"), f.take());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void boostZeroChangesNothingButIsApplied() {
+        Fixture f = Fixture.started();
+        f.send("play\t7\tmusic\tu1");
+        f.music.last().prepare();
+        f.take();
+        f.takeCalls();
+        f.send("boost\tmusic\t7\t0");
+        Tests.eq(NONE, f.take());
+        Tests.eq(Tests.lines("music gain u1 1.0", "music boost 0 u1"), f.takeCalls());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void boostAboveZeroReachesTheBackend() {
+        Fixture f = Fixture.started();
+        f.send("play\t7\tmusic\tu1");
+        f.music.last().prepare();
+        f.take();
+        f.takeCalls();
+        f.send("boost\tmusic\t7\t1200");
+        Tests.eq(NONE, f.take());
+        Tests.eq(Tests.lines("music gain u1 1.0", "music boost 1200 u1"), f.takeCalls());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void cueOnABusyChannelAnswersDoneAndPlaysNothing() {
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\ta1");
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tloading", "state\tannounce\tplaying"), f.take());
+        f.takeCalls();
+        f.send("cue\t9\tannounce\ta2");
+        Tests.eq(Tests.lines("done\t9\t1"), f.take());
+        Tests.eq(NONE, f.takeCalls());
+        f.announce.last().complete();
+        Tests.eq(Tests.lines("done\t3\t1", "state\tannounce\tidle"), f.take());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void cueOnAPreparingChannelAnswersDone() {
+        // The start earcon is still loading when the thinking tick fires.
+        Fixture f = Fixture.started();
+        f.send("play\t3\tannounce\ta1");
+        f.send("cue\t9\tannounce\ta2");
+        Tests.eq(Tests.lines("state\tannounce\tloading", "done\t9\t1"), f.take());
+        f.takeCalls();
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tplaying"), f.take());
+        Tests.eq(Tests.lines("announce start a1"), f.takeCalls());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void cueOnAnIdleChannelPlays() {
+        Fixture f = Fixture.started();
+        f.send("cue\t5\tmusic\tu1\tu2");
+        Tests.eq(Tests.lines("state\tmusic\tloading"), f.take());
+        f.music.last().prepare();
+        Tests.eq(Tests.lines("state\tmusic\tplaying"), f.take());
+        f.music.last().complete();
+        Tests.eq(Tests.lines("state\tmusic\tloading"), f.take());
+        f.music.last().prepare();
+        Tests.eq(Tests.lines("state\tmusic\tplaying"), f.take());
+        f.music.last().complete();
+        Tests.eq(Tests.lines("done\t5\t1", "state\tmusic\tidle"), f.take());
+        Tests.eq(Tests.lines("music prepare u1 1.0", "music start u1", "music release u1",
+                "music prepare u2 1.0", "music start u2", "music release u2"), f.takeCalls());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void pcmPlaysThroughThePcmBackend() {
+        Fixture f = Fixture.started();
+        f.send("pcm\t7\tannounce\tu1\tu2");
+        Tests.eq(Tests.lines("state\tannounce\tloading"), f.take());
+        Tests.eq(Tests.lines("pcm prepare u1 1.0"), f.takeCalls());
+        f.pcm.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tplaying"), f.take());
+        f.pcm.last().complete();
+        // The second url of the play takes the same backend.
+        Tests.eq(Tests.lines("state\tannounce\tloading"), f.take());
+        Tests.eq(Tests.lines("pcm start u1", "pcm release u1", "pcm prepare u2 1.0"), f.takeCalls());
+        f.pcm.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tplaying"), f.take());
+        f.pcm.last().complete();
+        Tests.eq(Tests.lines("done\t7\t1", "state\tannounce\tidle"), f.take());
+        Tests.eq(Tests.lines("pcm start u2", "pcm release u2"), f.takeCalls());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void pcmKeepsTheBoostOfItsTrack() {
+        Fixture f = Fixture.started();
+        f.send("pcm\t7\tannounce\tu1");
+        f.send("boost\tannounce\t7\t-600");
+        Tests.eq(Tests.lines("state\tannounce\tloading"), f.take());
+        Tests.eq(Tests.lines("pcm prepare u1 1.0"), f.takeCalls());
+        f.pcm.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tplaying"), f.take());
+        Tests.eq(Tests.lines("pcm gain u1 0.5011872", "pcm boost -600 u1", "pcm start u1"), f.takeCalls());
+        Tests.check(f.pcm.last().state == PState.STARTED, "the boosted pcm track plays");
+        f.send("boost\tannounce\t7\t600");
+        Tests.eq(Tests.lines("pcm gain u1 1.0", "pcm boost 600 u1"), f.takeCalls());
+        // A plus changed to a minus mid-track comes back as the reduced gain and the minus.
+        f.send("boost\tannounce\t7\t-600");
+        Tests.eq(Tests.lines("pcm gain u1 0.5011872", "pcm boost -600 u1"), f.takeCalls());
+        Tests.eq(NONE, f.log);
+    }
+
+    private static void pcmReplacesTheCurrentTrack() {
+        Fixture f = Fixture.started();
+        f.send("play\t7\tannounce\tu1");
+        f.announce.last().prepare();
+        Tests.eq(Tests.lines("state\tannounce\tloading", "state\tannounce\tplaying"), f.take());
+        f.takeCalls();
+        f.send("pcm\t8\tannounce\tu2");
+        Tests.eq(Tests.lines("done\t7\t0", "state\tannounce\tloading"), f.take());
+        Tests.eq(Tests.lines("announce release u1", "pcm prepare u2 1.0"), f.takeCalls());
+        f.pcm.last().prepare();
+        f.pcm.last().complete();
+        Tests.eq(Tests.lines("state\tannounce\tplaying", "done\t8\t1", "state\tannounce\tidle"), f.take());
+        Tests.eq(NONE, f.log);
+    }
+
     private static void malformedCommands() {
         Fixture f = Fixture.started();
         List<String> bad = Tests.lines("", "foo", "PLAY\t1\tmusic\tu", "play\t1\tradio\tu", "play\t1\tmusic",
                 "play\t\tmusic\tu", "play", "pause", "pause\tradio", "resume\tmusic\t", "resume\tradio",
                 "stop\tmusic\textra", "stop\tradio",
                 "gain\tmusic", "gain\tradio\t0.5", "gain\tmusic\t2", "gain\tmusic\t-0.1", "gain\tmusic\tNaN",
-                "gain\tmusic\tInfinity", "gain\tmusic\tx", "volume", "volume\tabc", "volume\t1.5",
+                "gain\tmusic\tInfinity", "gain\tmusic\tx",
+                "boost", "boost\tmusic\t7", "boost\tradio\t7\t-600", "boost\tmusic\t7\tx", "boost\tmusic\t7\t-600\t1",
+                "cue\t5\tmusic", "cue\t5\tradio\tu", "cue\t\tmusic\tu",
+                "pcm", "pcm\t1\tmusic", "pcm\t5\tradio\tu", "pcm\t\tmusic\tu",
+                "volume", "volume\tabc", "volume\t1.5",
                 "volume\t0.5\t1");
         for (String b : bad) {
             f.send(b);
@@ -810,10 +1128,11 @@ final class PlayerCoreTest {
         final List<String> calls = new ArrayList<>();
         final FakeBackend music = new FakeBackend("music", calls);
         final FakeBackend announce = new FakeBackend("announce", calls);
+        final FakeBackend pcm = new FakeBackend("pcm", calls);
         final FakeVolume volume = new FakeVolume();
         final FakeFetcher fetcher = new FakeFetcher();
         final List<Runnable> workerTasks = new ArrayList<>();
-        final PlayerCore core = new PlayerCore(out, log::add, this::exit, music, announce,
+        final PlayerCore core = new PlayerCore(out, log::add, this::exit, music, announce, pcm,
                 fetcher, workerTasks::add, Runnable::run);
         int exits;
 
@@ -965,6 +1284,7 @@ final class PlayerCoreTest {
         int durationMs = -1;
         int positionMs = -1;
         RuntimeException failQuery;
+        RuntimeException failBoost;
 
         FakePlayback(FakeBackend backend, String url, PlayerCore.Listener listener) {
             this.backend = backend;
@@ -990,6 +1310,15 @@ final class PlayerCoreTest {
         public void setGain(float gain) {
             require(state != PState.RELEASED, "gain");
             backend.calls.add(backend.channel + " gain " + url + " " + gain);
+        }
+
+        @Override
+        public void setBoost(int mB) {
+            require(state != PState.RELEASED, "boost");
+            if (failBoost != null) {
+                throw failBoost;
+            }
+            record("boost " + mB);
         }
 
         @Override

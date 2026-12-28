@@ -11,7 +11,8 @@ use log::{info, warn};
 use max_core::dialog::{Channel, PlayId};
 use max_core::inflight::InFlight;
 use max_core::player_proto::{
-    self, PlayState, PlayerEvent, gain_line, play_line, simple_line, volume_line,
+    self, PlayState, PlayerEvent, boost_line, cue_line, gain_line, pcm_line, play_line,
+    simple_line, volume_line,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -232,12 +233,17 @@ impl PlayerHandle {
         }
     }
 
-    pub fn play(&self, ch: Channel, urls: Vec<String>) -> PlayId {
+    fn new_in_flight(&self) -> PlayId {
         let id = PlayId(self.inner.next_id.get());
         self.inner.next_id.set(id.0 + 1);
         if let Ok(mut f) = self.inner.shared.in_flight.lock() {
             f.start(id);
         }
+        id
+    }
+
+    pub fn play(&self, ch: Channel, urls: Vec<String>) -> PlayId {
+        let id = self.new_in_flight();
         match play_line(id, ch, &urls) {
             Some(line) => self.send(line),
             None => {
@@ -246,6 +252,36 @@ impl PlayerHandle {
             }
         }
         id
+    }
+
+    /// Like `play`, but the helper answers `done` at once when the channel is busy.
+    pub fn cue(&self, ch: Channel, urls: Vec<String>) -> PlayId {
+        let id = self.new_in_flight();
+        match cue_line(id, ch, &urls) {
+            Some(line) => self.send(line),
+            None => {
+                warn!("player: unplayable url list ({} urls)", urls.len());
+                self.inner.shared.finish(id, false);
+            }
+        }
+        id
+    }
+
+    /// `play` through the helper's own PCM output — the answer with a gain above 0 dB.
+    pub fn pcm(&self, ch: Channel, urls: Vec<String>) -> PlayId {
+        let id = self.new_in_flight();
+        match pcm_line(id, ch, &urls) {
+            Some(line) => self.send(line),
+            None => {
+                warn!("player: unplayable url list ({} urls)", urls.len());
+                self.inner.shared.finish(id, false);
+            }
+        }
+        id
+    }
+
+    pub fn boost(&self, id: PlayId, ch: Channel, mb: i32) {
+        self.send(boost_line(id, ch, mb));
     }
 
     pub fn pause(&self, ch: Channel) {

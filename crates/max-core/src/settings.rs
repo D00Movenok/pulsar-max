@@ -6,6 +6,7 @@ use crate::clockfont::Size;
 use crate::dialog::FOLLOWUP_DURATION_MAX_S;
 use crate::pixelfont::{TextSize, scroll_ms};
 use crate::screen::Viz;
+use crate::thinking::Sound;
 
 /// The lamp from Home Assistant, persisted under upstream's key names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +45,8 @@ pub const MIC_GAIN_MAX_DB: u32 = 40;
 pub const DEFAULT_FOLLOWUP_S: u32 = 10;
 pub const COMMAND_OFFSET_MIN_MS: i32 = -100;
 pub const COMMAND_OFFSET_MAX_MS: i32 = 200;
+pub const ASSIST_GAIN_MIN_DB: i32 = -12;
+pub const ASSIST_GAIN_MAX_DB: i32 = 12;
 /// A change is written this long after the last one: a slider or an automation burst is one flash
 /// write, as in pulsar's `state.conf`.
 pub const SAVE_DELAY_MS: u64 = 1000;
@@ -63,6 +66,11 @@ pub struct Settings {
     pub light: Light,
     /// Hundredths (25..=400), so `Settings` stays `Eq`.
     pub led_speed: u16,
+    /// The Assist answer's gain, −12..12 dB; above 0 dB the helper's enhancer applies it.
+    pub assist_gain_db: i32,
+    pub thinking_sound: Sound,
+    /// Nearest station answers: the arbitration of a wake claim decides who starts the dialog.
+    pub nearest_station_answers: bool,
 }
 
 impl Default for Settings {
@@ -78,6 +86,9 @@ impl Default for Settings {
             tz: String::new(),
             light: Light::default(),
             led_speed: 100,
+            assist_gain_db: 0,
+            thinking_sound: Sound::Off,
+            nearest_station_answers: true,
         }
     }
 }
@@ -154,6 +165,19 @@ impl Settings {
                         .filter(|v| (LED_SPEED_MIN..=LED_SPEED_MAX).contains(v))
                         .unwrap_or(s.led_speed);
                 }
+                "assist_gain_db" => {
+                    s.assist_gain_db = value
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|v| (ASSIST_GAIN_MIN_DB..=ASSIST_GAIN_MAX_DB).contains(v))
+                        .unwrap_or(s.assist_gain_db);
+                }
+                "thinking_sound" => {
+                    s.thinking_sound = Sound::parse(value).unwrap_or(s.thinking_sound);
+                }
+                "nearest_station_answers" => {
+                    s.nearest_station_answers = flag(value).unwrap_or(s.nearest_station_answers);
+                }
                 _ => {}
             }
         }
@@ -171,7 +195,8 @@ impl Settings {
              followup_duration_s={}\ncommand_start_offset_ms={}\nclock_face={}\n\
              colon_blink={}\nclock_format={}\ntz={}\nclock_text_speed={}\nclock_text_size={}\n\
              clock_size={}\nclock_spoken_numbers={}\nlight_on={}\nlight_brightness={}\n\
-             light_r={}\nlight_g={}\nlight_b={}\nlight_effect={}\nled_speed={}\n",
+             light_r={}\nlight_g={}\nlight_b={}\nlight_effect={}\nled_speed={}\n\
+             assist_gain_db={}\nthinking_sound={}\nnearest_station_answers={}\n",
             self.viz.label(),
             u8::from(self.voice_indication),
             u8::from(self.wake_sound),
@@ -193,6 +218,9 @@ impl Settings {
             self.light.b,
             self.light.effect,
             self.led_speed,
+            self.assist_gain_db,
+            self.thinking_sound.label(),
+            u8::from(self.nearest_station_answers),
         )
     }
 }
@@ -274,6 +302,7 @@ fn color_byte(v: f32) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::spectrogram::Style;
+    use crate::thinking::Sound;
 
     fn custom() -> Settings {
         Settings {
@@ -297,7 +326,55 @@ mod tests {
                 effect: "Rainbow".to_string(),
             },
             led_speed: 250,
+            assist_gain_db: 3,
+            thinking_sound: Sound::Bamboo,
+            nearest_station_answers: false,
         }
+    }
+
+    #[test]
+    fn voice_keys_round_trip_and_bad_values_keep_the_default() {
+        let s = Settings {
+            assist_gain_db: -6,
+            thinking_sound: Sound::Knock,
+            nearest_station_answers: false,
+            ..custom()
+        };
+        assert_eq!(Settings::parse(&s.serialize()), s);
+        let d = Settings::default();
+        assert_eq!(
+            (
+                d.assist_gain_db,
+                d.thinking_sound,
+                d.nearest_station_answers
+            ),
+            (0, Sound::Off, true)
+        );
+        for text in [
+            "assist_gain_db=13",
+            "assist_gain_db=-13",
+            "assist_gain_db=loud",
+            "assist_gain_db=nan",
+            "thinking_sound=Huge",
+            "nearest_station_answers=yes",
+        ] {
+            assert_eq!(Settings::parse(text), Settings::default(), "{text}");
+        }
+        assert_eq!(Settings::parse("assist_gain_db=+6").assist_gain_db, 6);
+        assert_eq!(
+            Settings::parse("thinking_sound=Rise").thinking_sound,
+            Sound::Rise
+        );
+        assert!(Settings::parse("nearest_station_answers=1").nearest_station_answers);
+        assert!(!Settings::parse("nearest_station_answers=0").nearest_station_answers);
+        assert!(
+            Settings::default().serialize().contains(
+                "led_speed=100\nassist_gain_db=0\nthinking_sound=Off\n\
+                 nearest_station_answers=1\n"
+            ),
+            "{}",
+            Settings::default().serialize()
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ import android.media.MediaRecorder;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
@@ -150,6 +151,7 @@ public final class MaxHelper {
                 () -> System.exit(0),
                 new MediaBackend(AudioAttributes.CONTENT_TYPE_MUSIC),
                 new MediaBackend(AudioAttributes.CONTENT_TYPE_SPEECH),
+                new PcmBackend(main::post, System.err::println),
                 new UrlFetcher(),
                 worker,
                 main::post);
@@ -231,13 +233,34 @@ public final class MaxHelper {
                     .build();
         }
 
+        /** The track's length in ms, or 0 when the player will not tell. */
+        private static int durationOf(MediaPlayer player) {
+            try {
+                return player.getDuration();
+            } catch (RuntimeException e) {
+                return 0;
+            }
+        }
+
         @Override
         public PlayerCore.Playback prepare(String url, float gain, PlayerCore.Listener listener) throws IOException {
             MediaPlayer player = new MediaPlayer();
+            Handler main = new Handler(Looper.getMainLooper());
+            PlayerCore.CompletionHold hold = new PlayerCore.CompletionHold(SystemClock::elapsedRealtime, new PlayerCore.Scheduler() {
+                @Override
+                public void postDelayed(Runnable task, long ms) {
+                    main.postDelayed(task, ms);
+                }
+
+                @Override
+                public void remove(Runnable task) {
+                    main.removeCallbacks(task);
+                }
+            });
             try {
                 player.setAudioAttributes(attributes);
                 player.setOnPreparedListener(p -> listener.prepared());
-                player.setOnCompletionListener(p -> listener.completed());
+                player.setOnCompletionListener(p -> hold.completed(listener, durationOf(player)));
                 player.setOnErrorListener((p, what, extra) -> {
                     listener.error("MediaPlayer error " + what + "/" + extra);
                     return true;
@@ -252,12 +275,15 @@ public final class MaxHelper {
             return new PlayerCore.Playback() {
                 @Override
                 public void start() {
+                    hold.started();
                     player.start();
                 }
 
                 @Override
                 public void pause() {
                     player.pause();
+                    hold.stopped();
+                    hold.interrupted(listener);
                 }
 
                 @Override
@@ -266,7 +292,15 @@ public final class MaxHelper {
                 }
 
                 @Override
+                public void setBoost(int mB) {
+                    // Only the minus half reaches the player, as its volume: AudioEffect's
+                    // constructor segfaults this firmware's helper (a null dereference inside
+                    // native_setup), so no effect can add the plus.
+                }
+
+                @Override
                 public void release() {
+                    hold.release();
                     player.release();
                 }
 

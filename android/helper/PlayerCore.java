@@ -5,6 +5,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 /**
  * The player protocol of docs/architecture.md, "Протокол помощников", free of android.* so it is
@@ -22,6 +23,9 @@ final class PlayerCore {
         void pause();
 
         void setGain(float gain);
+
+        /** The track's boost in millibels: the backend decides what the plus half means; may throw. */
+        void setBoost(int mB);
 
         void release();
 
@@ -70,15 +74,15 @@ final class PlayerCore {
 
     /** {@code exit} ends the process and does not return. */
     PlayerCore(Writer out, Consumer<String> log, Runnable exit, Backend music, Backend announce,
-            Fetcher fetcher, Executor worker, Executor main) {
+            Backend pcm, Fetcher fetcher, Executor worker, Executor main) {
         this.out = out;
         this.log = log;
         this.exit = exit;
         this.fetcher = fetcher;
         this.worker = worker;
         this.main = main;
-        this.music = new Channel("music", music);
-        this.announce = new Channel("announce", announce);
+        this.music = new Channel("music", music, pcm);
+        this.announce = new Channel("announce", announce, pcm);
     }
 
     void start(Callable<Volume> openVolume) {
@@ -114,7 +118,16 @@ final class PlayerCore {
         String cmd = f[0];
         Channel ch = f.length > 1 ? channel(f[1]) : null;
         if (cmd.equals("play") && f.length >= 4 && !f[1].isEmpty() && channel(f[2]) != null) {
-            channel(f[2]).play(f[1], Arrays.copyOfRange(f, 3, f.length));
+            channel(f[2]).play(f[1], Arrays.copyOfRange(f, 3, f.length), false);
+        } else if (cmd.equals("pcm") && f.length >= 4 && !f[1].isEmpty() && channel(f[2]) != null) {
+            channel(f[2]).play(f[1], Arrays.copyOfRange(f, 3, f.length), true);
+        } else if (cmd.equals("cue") && f.length >= 4 && !f[1].isEmpty() && channel(f[2]) != null) {
+            Channel c = channel(f[2]);
+            if (c.id != null) {
+                emit("done\t" + f[1] + "\t1");
+            } else {
+                c.play(f[1], Arrays.copyOfRange(f, 3, f.length), false);
+            }
         } else if (cmd.equals("pause") && f.length == 2 && ch != null) {
             ch.pause();
         } else if (cmd.equals("resume") && f.length == 2 && ch != null) {
@@ -123,6 +136,8 @@ final class PlayerCore {
             ch.stop();
         } else if (cmd.equals("gain") && f.length == 3 && ch != null && isUnit(f[2])) {
             ch.setGain(Float.parseFloat(f[2]));
+        } else if (cmd.equals("boost") && f.length == 4 && ch != null && isInt(f[3])) {
+            ch.boost(f[2], Integer.parseInt(f[3]));
         } else if (cmd.equals("volume") && f.length == 2 && isUnit(f[1])) {
             setVolume(Float.parseFloat(f[1]), line);
         } else {
@@ -144,6 +159,15 @@ final class PlayerCore {
         try {
             float v = Float.parseFloat(s);
             return v >= 0f && v <= 1f;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static boolean isInt(String s) {
+        try {
+            Integer.parseInt(s);
+            return true;
         } catch (NumberFormatException e) {
             return false;
         }
@@ -202,28 +226,32 @@ final class PlayerCore {
     private final class Channel {
         final String name;
         private final Backend backend;
+        private final Backend pcm;
         private float gain = 1f;
         private String state = "idle";
         private Track track;
         private boolean paused;
         private String id;
         private String[] urls;
+        private boolean viaPcm;
         private int next;
         private int reportedPosition = -1;
         private boolean lengthSent;
 
-        Channel(String name, Backend backend) {
+        Channel(String name, Backend backend, Backend pcm) {
             this.name = name;
             this.backend = backend;
+            this.pcm = pcm;
         }
 
-        void play(String playId, String[] playUrls) {
+        void play(String playId, String[] playUrls, boolean viaPcm) {
             if (id != null) {
                 release();
                 emit("done\t" + id + "\t0");
             }
             id = playId;
             urls = playUrls;
+            this.viaPcm = viaPcm;
             next = 0;
             paused = false;
             reportedPosition = -1;
@@ -264,7 +292,19 @@ final class PlayerCore {
         void setGain(float g) {
             gain = g;
             if (track != null) {
-                track.playback.setGain(g);
+                // Mute and unmute resend the channel gain: a boosted track keeps its factor.
+                track.playback.setGain(track.boosted(g));
+            }
+        }
+
+        /** The answer gain for the track with this id; a track with another id, or no track, ignores it. */
+        void boost(String playId, int mb) {
+            if (track == null || id == null || !id.equals(playId)) {
+                return;
+            }
+            track.boost = Math.max(-1200, Math.min(1200, mb));
+            if (track.isPrepared) {
+                track.applyBoost();
             }
         }
 
@@ -348,15 +388,18 @@ final class PlayerCore {
         }
 
         private void playNext() {
+            // The urls of one play id are one track for the boost.
+            int boost = track == null ? Integer.MIN_VALUE : track.boost;
             release();
             if (next == urls.length) {
                 finish(true);
                 return;
             }
             Track t = new Track();
+            t.boost = boost;
             t.url = urls[next++];
             try {
-                t.playback = backend.prepare(t.url, gain, t);
+                t.playback = (viaPcm ? pcm : backend).prepare(t.url, gain, t);
             } catch (IOException | RuntimeException e) {
                 log.accept(name + ": " + e);
                 fail();
@@ -390,6 +433,9 @@ final class PlayerCore {
             Playback playback;
             String url;
             boolean isPrepared;
+            /** This track's gain boost in millibels; MIN_VALUE when it got none. */
+            int boost = Integer.MIN_VALUE;
+            private boolean boostLogged;
 
             @Override
             public void prepared() {
@@ -397,10 +443,33 @@ final class PlayerCore {
                     return;
                 }
                 isPrepared = true;
+                if (boost != Integer.MIN_VALUE) {
+                    applyBoost();
+                }
                 reportDuration();
                 if (!paused) {
                     playback.start();
                     setState("playing");
+                }
+            }
+
+            /** The channel gain with this track's boost as the player's volume. */
+            private float boosted(float g) {
+                return boost == Integer.MIN_VALUE
+                        ? g
+                        : g * Math.min(1f, (float) Math.pow(10, boost / 2000.0));
+            }
+
+            /** The boost lives in the track: minus as the player's volume; the plus is the backend's. */
+            private void applyBoost() {
+                playback.setGain(boosted(gain));
+                try {
+                    playback.setBoost(boost);
+                } catch (RuntimeException e) {
+                    if (!boostLogged) {
+                        boostLogged = true;
+                        log.accept(name + ": boost: " + e);
+                    }
                 }
             }
 
@@ -417,6 +486,90 @@ final class PlayerCore {
                     log.accept(name + ": " + reason);
                     fail();
                 }
+            }
+        }
+    }
+
+    /** Runs a delayed task later on the core's thread and can take it back. */
+    interface Scheduler {
+        void postDelayed(Runnable task, long ms);
+
+        void remove(Runnable task);
+    }
+
+    /**
+     * This firmware's player reports completion as soon as the decoder reaches the end of the data,
+     * before a track shorter than the output buffer has rendered: the frames are still queued, and
+     * a release at once drops them. Such a completion is held until the track's length has had its
+     * time to play.
+     */
+    static final class CompletionHold {
+        /** A track that fits the output buffer is still silent when its completion comes early. */
+        static final long MIN_LENGTH_MS = 500;
+        /** The output starts up to ~180 ms after the player does; this leaves a margin past that. */
+        static final long TAIL_MS = 300;
+        /** Timing noise below this is not an early completion. */
+        private static final long SLACK_MS = 50;
+
+        private final LongSupplier clock;
+        private final Scheduler scheduler;
+        private long playedMs;
+        private long segmentStart;
+        private boolean open;
+        private boolean released;
+        private Runnable fire;
+
+        CompletionHold(LongSupplier clock, Scheduler scheduler) {
+            this.clock = clock;
+            this.scheduler = scheduler;
+        }
+
+        void started() {
+            segmentStart = clock.getAsLong();
+            open = true;
+        }
+
+        void stopped() {
+            if (open) {
+                open = false;
+                playedMs += clock.getAsLong() - segmentStart;
+            }
+        }
+
+        /** The player's completion, handed to the listener now or once the rest has played. */
+        void completed(PlayerCore.Listener listener, int durationMs) {
+            stopped();
+            if (durationMs <= 0) {
+                // Without a length (HA's streamed answer) the track counts as the shortest that
+                // completes early.
+                durationMs = (int) MIN_LENGTH_MS;
+            }
+            long remain = durationMs + TAIL_MS - playedMs;
+            // A completion this early cannot be the end of the sound.
+            if (durationMs <= SLACK_MS || remain <= TAIL_MS + SLACK_MS) {
+                listener.completed();
+                return;
+            }
+            fire = () -> {
+                if (!released) {
+                    listener.completed();
+                }
+            };
+            scheduler.postDelayed(fire, remain);
+        }
+
+        /** A pause during the hold: the track is over, so its completion goes out now. */
+        void interrupted(PlayerCore.Listener listener) {
+            if (fire != null) {
+                release();
+                listener.completed();
+            }
+        }
+
+        void release() {
+            released = true;
+            if (fire != null) {
+                scheduler.remove(fire);
             }
         }
     }

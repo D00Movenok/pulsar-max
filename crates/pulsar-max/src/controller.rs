@@ -5,9 +5,12 @@ use max_core::ambient::AmbientDimmer;
 use max_core::audio::{SentAudio, apply_gain, gain_from_db};
 use max_core::clock::{Face, Format};
 use max_core::commands::{
-    MusicAction, MusicOp, MusicOwnership, MusicState, TransportCmd, command_of, music_ops,
+    COMMAND_AFTER_WAKE_MS, MusicAction, MusicOp, MusicOwnership, MusicState, TransportCmd,
+    command_of, music_ops,
 };
-use max_core::dialog::{Channel, Dialog, Effects, HaTimerEvent, PlayId, Sounds, Timer, Ui, Va};
+use max_core::dialog::{
+    Channel, Dialog, Effects, HaTimerEvent, PlayId, Sounds, Timer, Ui, Va, WakeArbitration,
+};
 use max_core::input::{InputAction, Keypad, Press, knob_turn};
 use max_core::leds::parse_led_color;
 use max_core::lux::should_publish;
@@ -18,12 +21,14 @@ use max_core::player_proto::{PlayState, PlayerEvent};
 use max_core::preroll::{self, Preroll};
 use max_core::screen::{ScreenChoice, ScreenCmd, Viz, playback_started, screen_source};
 use max_core::settings::{self, Light, Settings};
+use max_core::thinking::Sound;
 use pulsar_core::Timers;
 use pulsar_esphome::{
     ActionId, AnnounceRequest, ApiEvent, ApiHandle, BinarySensorId, EventId, LightState,
     MediaCommand, MediaCommandRequest, MediaState, NumberId, SelectId, SensorId, SwitchId, TextId,
     TimerEvent, UpdateState, VaEvent,
 };
+use pulsar_lan::arbiter::{ArbiterEvent, ArbiterHandle};
 use pulsar_lan::mdns::MdnsHandle;
 use pulsar_sendspin::{SendspinEvent, SendspinHandle, Transport};
 
@@ -44,6 +49,16 @@ const PREROLL_CHUNK: usize = 512;
 pub enum Flow {
     Continue,
     Exit,
+}
+
+/// A wake claim waiting for the arbiter's window to close: the pre-roll stays in the ring and
+/// is read only after the decision.
+struct PendingWake {
+    claim_id: u64,
+    end: u64,
+    level_db: f32,
+    /// A command phrase heard inside the window; the last one wins, as upstream's arb_command.
+    command: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +95,10 @@ pub struct Controller {
     clock_text: String,
     /// The ambient-light dimmer of the ring's pulsar layers.
     dimmer: AmbientDimmer,
+    /// The wake arbiter's handle; `None` until `set_arbiter`. `!Send`: `run` stays local.
+    arbiter: Option<ArbiterHandle>,
+    /// The claim of a wake word awaiting the arbiter's decision.
+    pending_wake: Option<PendingWake>,
 }
 
 pub struct Fx {
@@ -158,7 +177,15 @@ impl Controller {
             start_earcon,
             clock_text: String::new(),
             dimmer: AmbientDimmer::default(),
+            arbiter: None,
+            pending_wake: None,
         };
+        // The saved voice entity values drive the dialog at start; the thinking sound without
+        // a preview.
+        me.dialog
+            .set_assist_gain(me.settings.assist_gain_db, &mut me.fx);
+        me.sync_mute();
+        me.dialog.restore_thinking_sound(me.settings.thinking_sound);
         me.apply_ring();
         me
     }
@@ -166,6 +193,28 @@ impl Controller {
     pub fn set_screen(&mut self, screen: Option<ScreenHandle>) {
         self.fx.screen = screen;
         self.apply_clock();
+    }
+
+    pub fn set_arbiter(&mut self, arbiter: Option<ArbiterHandle>) {
+        self.arbiter = arbiter;
+    }
+
+    /// The cue wav per «Thinking sound» option, written into the data dir at startup.
+    pub fn set_thinking_cues(&mut self, cues: Vec<(Sound, String)>) {
+        self.dialog.set_thinking_cues(cues);
+    }
+
+    /// The media mute drives the dialog too: the thinking cue ticks hold back while muted.
+    fn set_muted(&mut self, muted: bool) {
+        self.fx.set_muted(muted);
+        self.dialog.set_muted(muted);
+    }
+
+    /// A volume command unmutes inside `Effects::music`, where `Fx` cannot reach the dialog:
+    /// after such a call the dialog's flag follows the station's.
+    fn sync_mute(&mut self) {
+        let muted = self.fx.muted;
+        self.dialog.set_muted(muted);
     }
 
     /// The saved lamp, speed and select drive the ring thread at start; the dimmer is at full
@@ -262,6 +311,8 @@ impl Controller {
             }
             Some(InputAction::Action(Press::Short)) => {
                 self.fx.api.fire_event(EventId::Button, "action");
+                // The button is another way into a dialog: the pending claim cannot win it.
+                self.cancel_arbitration();
                 self.dialog.button(&mut self.fx);
             }
             Some(InputAction::Action(Press::Long)) => {
@@ -301,6 +352,10 @@ impl Controller {
         if let Some(w) = &self.wake {
             w.set_enabled(on);
         }
+        if !on {
+            // Upstream drops the claim when the microphones go off mid-window.
+            self.cancel_arbitration();
+        }
     }
 
     pub fn publish_all(&self) {
@@ -310,10 +365,10 @@ impl Controller {
         api.publish_binary_sensor(BinarySensorId::HwMicMute, self.mics.hw_muted());
         api.publish_switch(SwitchId::AutoUpdate, false);
         api.publish_switch(SwitchId::WakeSound, self.settings.wake_sound);
-        api.publish_select(SelectId::ThinkingSound, "Off");
-        api.publish_number(NumberId::AssistGain, 0.0);
-        api.publish_switch(SwitchId::NearestAnswers, false);
         let s = &self.settings;
+        api.publish_select(SelectId::ThinkingSound, s.thinking_sound.label());
+        api.publish_number(NumberId::AssistGain, s.assist_gain_db as f32);
+        api.publish_switch(SwitchId::NearestAnswers, s.nearest_station_answers);
         api.publish_switch(SwitchId::VoiceIndication, s.voice_indication);
         api.publish_number(NumberId::MicGain, s.mic_gain_db as f32);
         api.publish_number(NumberId::FollowupDuration, s.followup_s as f32);
@@ -370,6 +425,84 @@ impl Controller {
     }
 
     pub fn on_wake(&mut self, end: u64) {
+        // A second word inside the window belongs to the claim already waiting: taking the
+        // normal path here would start the dialog during the hold.
+        if self.pending_wake.is_some() {
+            return;
+        }
+        if self.settings.nearest_station_answers
+            && let Some(arbiter) = self.arbiter.as_ref().filter(|a| a.ok())
+        {
+            let tail = self
+                .preroll
+                .tail(end, preroll::LEVEL_FRAMES * preroll::LEVEL_FRAME);
+            // `tail` ends at `end` itself, so its first sample sits one past `end - len`.
+            let level = preroll::wake_level_db(&tail, end + 1 - tail.len() as u64);
+            match self.dialog.wake_arbitration(&self.fx) {
+                WakeArbitration::StopRing => {
+                    // Busy, no decision: the ring stops here and keeps the peers quiet.
+                    arbiter.claim(WAKE_WORD_ID, level, true, false);
+                }
+                WakeArbitration::Dialog { busy } => {
+                    let claim_id = arbiter.claim(WAKE_WORD_ID, level, busy, true);
+                    self.pending_wake = Some(PendingWake {
+                        claim_id,
+                        end,
+                        level_db: level,
+                        command: None,
+                    });
+                    self.dialog.set_arbitrating(true);
+                    // The earcon and the stream wait for the decision; the pre-roll ring
+                    // keeps the audio across the window.
+                    return;
+                }
+                WakeArbitration::NoClaim => {}
+            }
+        }
+        self.wake_now(end);
+    }
+
+    pub fn on_arbitration(&mut self, ev: ArbiterEvent) {
+        // The only event kind today; a `Decided` may still arrive after a `cancel`, matched
+        // by id below.
+        let ArbiterEvent::Decided {
+            claim_id,
+            won,
+            best,
+            peers,
+        } = ev;
+        let Some(pending) = self.pending_wake.as_ref() else {
+            return;
+        };
+        if pending.claim_id != claim_id {
+            return;
+        }
+        let pending = self.pending_wake.take().expect("claim id matched");
+        self.dialog.set_arbitrating(false);
+        if won {
+            info!(
+                "voice: wake answers here ({peers} peer(s), {} dB)",
+                pending.level_db
+            );
+            self.wake_now(pending.end);
+            if let Some(phrase) = pending.command {
+                self.on_command(&phrase);
+            }
+        } else {
+            info!(
+                "voice: wake lost to {} ({} dB against {} dB{})",
+                best.station,
+                best.level_db,
+                pending.level_db,
+                if best.busy { ": busy" } else { "" }
+            );
+            self.dialog
+                .block_commands(COMMAND_AFTER_WAKE_MS, &mut self.fx);
+        }
+    }
+
+    /// Today's path: the dialog decides and the pre-roll goes out at once.
+    fn wake_now(&mut self, end: u64) {
         if !self.dialog.wake(WAKE_PHRASE, &mut self.fx) {
             return;
         }
@@ -380,7 +513,25 @@ impl Controller {
         }
     }
 
+    /// Upstream's cancel sites: any way into a dialog that is not the decided wake, and the
+    /// microphones going off. A stale `Decided` may still arrive and is dropped by id.
+    fn cancel_arbitration(&mut self) {
+        if self.pending_wake.take().is_none() {
+            return;
+        }
+        if let Some(a) = &self.arbiter {
+            a.cancel();
+        }
+        self.dialog.set_arbitrating(false);
+    }
+
     pub fn on_command(&mut self, phrase: &str) {
+        // Inside the arbitration window the phrase belongs to the pending wake: «Алиса, стоп»
+        // must not be judged as a standalone command.
+        if let Some(pending) = self.pending_wake.as_mut() {
+            pending.command = Some(phrase.to_owned());
+            return;
+        }
         let Some(c) = command_of(phrase) else {
             debug!("command '{phrase}': no action on this station");
             return;
@@ -394,7 +545,10 @@ impl Controller {
                 .as_ref()
                 .is_some_and(SendspinHandle::connected),
         );
-        let outcome = self.dialog.command(c, owns, &mut self.fx);
+        let outcome = self
+            .dialog
+            .command(c, owns, self.fx.sendspin_streaming(), &mut self.fx);
+        self.sync_mute();
         info!("command '{phrase}': {outcome:?}");
     }
 
@@ -422,7 +576,7 @@ impl Controller {
                 let v = media::volume_from_index(index, max);
                 let c = self.fx.volume.on_report(v, pulsar_core::now_ms());
                 if c.unmute && self.fx.muted {
-                    self.fx.set_muted(false);
+                    self.set_muted(false);
                 }
                 if c.settled
                     && let Some(ss) = &self.fx.sendspin
@@ -461,6 +615,7 @@ impl Controller {
                 let ev = va(event);
                 log_voice_event(ev, &data);
                 self.dialog.on_va(ev, &data, &mut self.fx);
+                self.sync_mute();
             }
             ApiEvent::VoiceStartFailed { run } => self.dialog.on_start_failed(run, &mut self.fx),
             ApiEvent::VoiceAudioOverflow { run } => {
@@ -633,9 +788,16 @@ impl Controller {
                     .api
                     .publish_select(SelectId::MusicViz, self.settings.viz.label());
             }
-            ApiEvent::Select(SelectId::ThinkingSound, _) => {
-                // Behavior arrives in project 5; the state stays factual, not an echo.
-                self.fx.api.publish_select(SelectId::ThinkingSound, "Off");
+            ApiEvent::Select(SelectId::ThinkingSound, v) => {
+                if let Some(sound) = Sound::parse(&v) {
+                    self.settings.thinking_sound = sound;
+                    self.store_settings();
+                    self.dialog.set_thinking_sound(sound, &mut self.fx);
+                }
+                self.fx.api.publish_select(
+                    SelectId::ThinkingSound,
+                    self.settings.thinking_sound.label(),
+                );
             }
             ApiEvent::Select(id, v) => self.fx.api.publish_select(id, &v),
             ApiEvent::MdnsTxtChanged(txt) => {
@@ -672,6 +834,10 @@ impl Controller {
 
     fn on_announce(&mut self, req: AnnounceRequest) {
         let urls = media::announce_urls(req.preannounce_media_id, req.media_id);
+        if req.start_conversation {
+            // The announcement continues into a dialog: the claim cannot win it.
+            self.cancel_arbitration();
+        }
         self.dialog
             .on_announce(urls, req.start_conversation, &mut self.fx);
     }
@@ -701,7 +867,7 @@ impl Controller {
                 MediaAction::Resume => self.fx.player.resume(Channel::Music),
                 MediaAction::Pause => self.fx.player.pause(Channel::Music),
                 MediaAction::Stop => self.fx.player.stop(Channel::Music),
-                MediaAction::SetMuted(m) => self.fx.set_muted(m),
+                MediaAction::SetMuted(m) => self.set_muted(m),
                 MediaAction::LeaveSendspin => {
                     if let Some(ss) = &self.fx.sendspin {
                         ss.yield_to_local();
@@ -767,7 +933,7 @@ impl Controller {
                 self.update_screen(active);
             }
             SendspinEvent::Volume(v) => self.fx.set_volume(v),
-            SendspinEvent::Mute(m) => self.fx.set_muted(m),
+            SendspinEvent::Mute(m) => self.set_muted(m),
             SendspinEvent::PairingWindow(open) => {
                 self.pairing_prompt = open;
                 // The owner reads the code off the screen to type it into the server: a code
@@ -816,6 +982,10 @@ impl Controller {
                 self.store_settings();
                 self.apply_clock();
             }
+            SwitchId::NearestAnswers => {
+                self.settings.nearest_station_answers = on;
+                self.store_settings();
+            }
             _ => {}
         }
         self.fx.api.publish_switch(id, on);
@@ -862,9 +1032,10 @@ impl Controller {
                 self.fx.api.publish_number(id, v);
             }
             NumberId::AssistGain => {
-                // Behavior arrives in project 5; the state stays factual, not an echo.
-                self.fx.api.publish_number(id, 0.0);
-                return;
+                let db = (v.round() as i32).clamp(-12, 12);
+                self.settings.assist_gain_db = db;
+                self.dialog.set_assist_gain(db, &mut self.fx);
+                self.fx.api.publish_number(id, db as f32);
             }
             _ => {
                 self.fx.api.publish_number(id, v);
@@ -1016,6 +1187,10 @@ impl Effects for Fx {
         self.player.play(ch, urls)
     }
 
+    fn play_pcm(&mut self, ch: Channel, urls: Vec<String>) -> PlayId {
+        self.player.pcm(ch, urls)
+    }
+
     fn stop_play(&mut self, ch: Channel) {
         self.player.stop(ch);
     }
@@ -1059,6 +1234,18 @@ impl Effects for Fx {
         if let Some(s) = &self.screen {
             s.speech_number_gone();
         }
+    }
+
+    fn speech_boost(&mut self, id: PlayId, mb: i32) {
+        self.player.boost(id, Channel::Announce, mb);
+    }
+
+    fn play_cue(&mut self, urls: Vec<String>) -> PlayId {
+        self.player.cue(Channel::Announce, urls)
+    }
+
+    fn voice_command(&mut self, name: &str) {
+        self.api.fire_event(EventId::VoiceCommand, name);
     }
 }
 

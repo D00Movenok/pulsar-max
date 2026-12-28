@@ -11,7 +11,7 @@ if [ -x /usr/libexec/java_home ]; then
 fi
 : "${JAVA_HOME:?set JAVA_HOME to a JDK 17}"
 export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
-CORE="PlayerCore.java Mp3Length.java Capture.java"
+CORE="PlayerCore.java Limiter.java Mp3Length.java Capture.java"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -22,7 +22,7 @@ javac --release 8 -Xlint:all -Xlint:-options -Werror -d "$TMP/test" $CORE test/*
 java -cp "$TMP/test" Tests
 
 javac -source 8 -target 8 -Xlint:all -Xlint:-options -Werror -bootclasspath "$ANDROID_JAR:$BUILD_TOOLS/core-lambda-stubs.jar" \
-    -d "$TMP/classes" MaxHelper.java $CORE
+    -d "$TMP/classes" MaxHelper.java PcmBackend.java $CORE
 "$D8" --min-api 28 --lib "$ANDROID_JAR" --output "$TMP" "$TMP"/classes/*.class
 mv "$TMP/classes.dex" build/helper.dex
 echo "$(pwd)/build/helper.dex"

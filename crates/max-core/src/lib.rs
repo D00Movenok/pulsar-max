@@ -34,5 +34,6 @@ pub mod settings;
 pub mod spectrogram;
 pub mod spectrum_sync;
 pub mod speech_numbers;
+pub mod thinking;
 pub mod timers;
 pub mod wifi;

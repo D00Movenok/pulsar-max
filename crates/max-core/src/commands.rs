@@ -12,6 +12,8 @@ pub enum VoiceCommand {
     Stop,
     Pause,
     Resume,
+    Like,
+    Dislike,
     Louder,
     Quieter,
     Next,
@@ -44,6 +46,8 @@ pub fn command_of(word: &str) -> Option<VoiceCommand> {
         "стоп" | "хватит" => VoiceCommand::Stop,
         "пауза" => VoiceCommand::Pause,
         "продолжи" | "играй" => VoiceCommand::Resume,
+        "лайк" => VoiceCommand::Like,
+        "дизлайк" => VoiceCommand::Dislike,
         "громче" => VoiceCommand::Louder,
         "тише" => VoiceCommand::Quieter,
         "дальше" | "следующий" => VoiceCommand::Next,
@@ -58,12 +62,18 @@ fn word_break(c: char) -> bool {
         || matches!(c, '«' | '»' | '\u{2010}'..='\u{2027}' | '‹' | '›')
 }
 
-/// Whole phrase only, so "хватит ли времени" stays a request.
+/// Whole phrase only, so "хватит ли времени" stays a request. Upstream's word list: one
+/// address in front (the wake word may sit in the audio), then only stop words of any tongue.
 pub fn stt_stop(text: &str) -> bool {
     let text = text.to_lowercase();
     let mut words = text.split(word_break).filter(|w| !w.is_empty()).peekable();
-    words.next_if(|w| matches!(*w, "алиса" | "яндекс"));
-    words.peek().is_some() && words.all(|w| command_of(w) == Some(VoiceCommand::Stop))
+    words.next_if(|w| {
+        matches!(
+            *w,
+            "алиса" | "яндекс" | "alisa" | "alice" | "yandex" | "yasmina" | "ясмина"
+        )
+    });
+    words.peek().is_some() && words.all(|w| matches!(w, "стоп" | "хватит" | "stop"))
 }
 
 /// "Алиса, громкость 5" as a whole phrase, on Alice's 0-10 scale (the station shows 1-10).
@@ -112,16 +122,22 @@ fn number_word(w: &str) -> Option<u32> {
 }
 
 /// No arbitration for commands: every station that hears a word acts. Accepted compromise:
-/// "хватит ли ..." past the window cancels the dialog.
+/// "хватит ли ..." past the window cancels the dialog. After the wake word only the words that
+/// cancel the wake act here, as pulsar v0.9.0 has it: «играй», «продолжи» and the ratings stay
+/// part of Assist's request; Like/Dislike otherwise run on a Sendspin stream of this station.
 pub fn command_allowed(
     c: VoiceCommand,
     wake: bool,
     in_dialog: bool,
-    sounding: bool,
     owns_music: bool,
+    sounding: bool,
+    sendspin_streaming: bool,
 ) -> bool {
     if wake {
-        return true;
+        return !matches!(
+            c,
+            VoiceCommand::Resume | VoiceCommand::Like | VoiceCommand::Dislike
+        );
     }
     if in_dialog {
         return c == VoiceCommand::Stop;
@@ -132,6 +148,7 @@ pub fn command_allowed(
         VoiceCommand::Pause | VoiceCommand::Resume | VoiceCommand::Next | VoiceCommand::Prev => {
             owns_music
         }
+        VoiceCommand::Like | VoiceCommand::Dislike => sendspin_streaming,
     }
 }
 
@@ -616,34 +633,89 @@ mod tests {
     }
 
     #[test]
-    fn command_permission() {
-        use VoiceCommand::*;
-        for c in [Stop, Pause, Resume, Louder, Quieter, Next, Prev] {
+    fn rating_words() {
+        assert_eq!(command_of("лайк"), Some(VoiceCommand::Like));
+        assert_eq!(command_of("дизлайк"), Some(VoiceCommand::Dislike));
+        assert_eq!(command_of("лайкнуть"), None);
+    }
+
+    #[test]
+    fn ratings_pass_only_without_the_wake_word_in_no_dialog_and_with_a_stream() {
+        for c in [VoiceCommand::Like, VoiceCommand::Dislike] {
             assert!(
-                command_allowed(c, true, false, false, false),
+                !command_allowed(c, true, false, false, false, true),
                 "{c:?} after the wake word"
             );
             assert!(
-                command_allowed(c, false, false, false, true),
+                !command_allowed(c, false, true, false, false, true),
+                "{c:?} in a dialog"
+            );
+            assert!(
+                command_allowed(c, false, false, false, false, true),
+                "{c:?} streaming"
+            );
+            assert!(
+                !command_allowed(c, false, false, false, false, false),
+                "{c:?} without a stream"
+            );
+            assert!(
+                !command_allowed(c, false, false, true, true, false),
+                "{c:?} own music does not replace the stream"
+            );
+        }
+    }
+
+    #[test]
+    fn stt_stop_understands_upstream_addresses_and_stop() {
+        for text in [
+            "stop",
+            "Ясмина, стоп",
+            "yasmina стоп",
+            "Алиса, хватит, stop",
+        ] {
+            assert!(stt_stop(text), "{text:?}");
+        }
+        for text in [
+            "стоп, пока играет музыка",
+            "Стоп, стоп-кран",
+            "alisa stop music",
+            "stopwatch",
+        ] {
+            assert!(!stt_stop(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn command_permission() {
+        use VoiceCommand::*;
+        for c in [Stop, Pause, Resume, Louder, Quieter, Next, Prev] {
+            // pulsar v0.9.0: after the wake word «играй» and «продолжи» are Assist's to answer.
+            assert_eq!(
+                command_allowed(c, true, false, true, true, true),
+                c != Resume,
+                "{c:?} after the wake word"
+            );
+            assert!(
+                command_allowed(c, false, false, true, false, false),
                 "{c:?} with own music"
             );
             assert_eq!(
-                command_allowed(c, false, false, false, false),
+                command_allowed(c, false, false, false, false, false),
                 c == Stop,
                 "{c:?} silent"
             );
             assert_eq!(
-                command_allowed(c, false, false, true, false),
+                command_allowed(c, false, false, false, true, false),
                 matches!(c, Stop | Louder | Quieter),
                 "{c:?} sounding"
             );
             assert_eq!(
-                command_allowed(c, false, true, true, true),
+                command_allowed(c, false, true, true, true, false),
                 c == Stop,
                 "{c:?} in a dialog"
             );
             assert_eq!(
-                command_allowed(c, false, true, false, false),
+                command_allowed(c, false, true, false, false, false),
                 c == Stop,
                 "{c:?} in a silent dialog"
             );

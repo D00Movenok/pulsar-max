@@ -118,16 +118,48 @@ and restore it as above.
   effect for source `MIC`. `android/helper/MaxHelper.java` runs as root under `app_process` in two
   processes: `capture` (`AudioRecord` with `setChannelIndexMask(0xffff)`, needs a fake
   `ActivityThread`/`opPackageName`; streams channels 1,2,3,13,14 = `vqe_0`, `vqe_bnr`, raw mic, speaker reference L/R) and
-  `player` (`MediaPlayer` per channel, `STREAM_MUSIC` through reflected `IAudioService`). The line protocol is in
+  `player` (`MediaPlayer` per channel plus its own PCM output for boosted answers, `STREAM_MUSIC`
+  through reflected `IAudioService`). The line protocol is in
   docs/architecture.md, "Протокол помощников"; its Rust side is `max-core/src/player_proto.rs`.
   `crates/pulsar-max/src/{capture,player}.rs` spawn and restart them; `max-core` decimates
-  48 -> 16 kHz and keeps the exactly-one-`done`-per-play bookkeeping (`inflight.rs`).
+  48 -> 16 kHz and keeps the exactly-one-`done`-per-play bookkeeping (`inflight.rs`). The `player`
+  protocol also has `pcm <id> <канал> <urls…>` — like `play`, but the tracks go through the
+  helper's own PCM path (`PcmBackend`; the daemon picks it for an Assist answer whose gain is
+  above 0 dB) — `boost <канал> <id> <мБ>` — the multiplier belongs to the play id (minus scales
+  the player's volume, plus scales the PCM multiplier), applied at prepare and live — and
+  `cue <id> <канал> <urls…>`, which plays only on an idle channel (`done <id> 1` at once
+  otherwise). This firmware's `MediaPlayer` reports completion as soon as the decoder reaches the
+  end of the data, before a track shorter than the output buffer has rendered: `PlayerCore`'s
+  `CompletionHold` keeps the player for the track's length plus 300 ms — 0.8 s when the player
+  has no length, as with HA's streamed answer — or a short cue is dropped. The plus needs the
+  helper's own output because Android audio effects crash this firmware (`docs/max.md`,
+  "Звук"): `Limiter.java` is the port of upstream `pulsar-media/src/pcm_out.rs` (a 5 ms
+  block, one block of lookahead while the gain is above unity, a gain ≤ 1 passes the samples
+  raw, the ceiling 29204 keeps peaks 1 dB under full scale; rate and channels come from the
+  track), and `PcmBackend` runs one worker thread per answer: fetch the MP3 whole (connect
+  2 s, read 15 s, at most 8 MiB — more is an error), decode it over a `MediaDataSource` with
+  `MediaCodec`, limit it and play it on an `AudioTrack` (`USAGE_MEDIA`/`CONTENT_TYPE_SPEECH`,
+  a 200 ms buffer). Before the completion it appends 200 ms of silence and waits until the
+  mixer has taken every frame — the mixer's head leads the speaker by ~136 ms, so an early
+  release would cut the tail; `positionMs` is capped at the length; `release` unblocks a
+  blocked write with `pause()` + `flush()`; a failure of this path loses the answer, and the
+  dialog goes on. The helper's compile
+  against `android.jar` runs on the dev host (SDK in `~/android-sdk`).
 - **Dialog.** `max-core/src/dialog.rs` is pulsar's voice logic as a pure state machine over the
   `Effects` trait; `crates/pulsar-max/src/controller.rs` implements `Effects` over pulsar-esphome
   and the player. Runs start from HA (`assist_satellite.start_conversation`, announcements);
   pulsar-esphome hardcodes flags=0, so HA-side wake word is not available. The action button
   starts runs too. Earcons and the HA timer ring play io.sdk's own sound files in place
   (`Sounds`, built in main.rs), the timer falling back to a generated `timer_alert.wav`.
+  `max-core/src/thinking.rs` ports upstream's thinking-cue rules (armed at `IntentStart`, first
+  cue 3 s later, every 3 s; the cue goes out through `Effects::play_cue` — helper `cue`); the
+  answer's track gets `Effects::speech_boost` at every `play_tts` and on slider moves
+  (`Dialog::set_assist_gain`); `play_tts` sends a gain above 0 as `Effects::play_pcm` and zero
+  or below as `Effects::play`, and the daemon publishes −12…+12 without the old −12…0 clamp
+  (`Controller::on_number`). `WakeArbitration` / `Dialog::wake_arbitration(&self, fx)` mirror
+  `wake`'s conditions for the controller — plus `NoClaim` without the voice pipeline or while a
+  claim pends. `Controller::sync_mute` re-syncs the dialog's mute flag after `dialog.command` and
+  `dialog.on_va`: `MusicOp::Unmute` unmutes inside `Fx`, where the `Dialog` is unreachable.
 - **Wake word.** `crates/max-wake` is io.sdk's own "Алиса" spotter reimplemented (fbank,
   chen14 decision, anti-ad frequency filter; docs/max.md, "Ключевое слово"), host-tested against
   the Python references in `probes/spotter/`. On the station the model and `flags.txt` are read in
@@ -135,13 +167,36 @@ and restore it as above.
   from its APK (`crates/pulsar-max/src/tflite.rs`). The capture thread tees positioned 16 kHz
   `vqe_0`/`vqe_bnr`/raw-mic chunks to the wake thread (`wake.rs`, bounded `try_send`); a hit
   carries the stream position, and the controller sends the `Preroll` after it, then live audio.
+  With «Nearest station answers» on, the controller claims each hit (`pulsar_lan::arbiter`, UDP
+  port 6054; the handle is `!Send` — `Rc` inside — and stays on `run()`'s local task) and holds
+  the dialog start until `Decided` (≤ 250 ms): `PendingWake` keeps the wake `end`, the pre-roll
+  ring keeps the audio across the window and is read after the decision, a command heard inside
+  the window is queued for the win, and the button, mics off and an announce that starts a
+  conversation cancel the claim (a second word in the window is ignored). The claim level is
+  `preroll::wake_level_db` — a port of upstream's frontend — over the last 47×512 `vqe_0`
+  samples; the loser does not start a dialog and blocks its local commands for 2.5 s.
 - **Voice commands.** The same thread runs io.sdk's command spotter (`max-wake` `nnet.rs`,
   `chen14_multi.rs`, `command.rs`: a Kaldi nnet3 Q16 model run like io.sdk, int16 dynamically
   quantized matmul in 6-frame batches with an overflow-free lane bound, f32 conv; multi-word chen14;
   docs/max.md, "Команды стока") on `vqe_0`, model read in place (`command` in `spotter.json`).
   pulsar's command rules are `max-core/src/commands.rs` and `Dialog::command`; `music_ops` turns
   a `MusicAction` (`Effects::music`) into player, Sendspin and volume operations that the controller
-  only executes.
+  only executes. `command_of` gained «лайк»/«дизлайк» (`VoiceCommand::{Like, Dislike}` → HA
+  `VoiceCommand` events, only without «Алиса», outside a dialog and while the Sendspin stream
+  plays). After the wake word only the words that cancel the wake act here — pulsar v0.9.0's rule,
+  adopted on 27 December 2026: «играй», «продолжи», «лайк» and «дизлайк» stay part of Assist's
+  request (`CommandOutcome::ToAssist`). `stt_stop` understands the upstream addresses (алиса|яндекс|alisa|alice|yandex|yasmina|
+  ясмина) followed by only стоп|хватит|stop as a whole phrase.
+- **Voice entities.** The «Assist response gain» number, the «Thinking sound» select and the
+  «Nearest station answers» switch persist under `assist_gain_db`, `thinking_sound`,
+  `nearest_station_answers` in `settings.conf`. The six upstream wavs
+  `crates/pulsar-max/assets/thinking-*.wav` are embedded with `include_bytes!` and written into
+  `<data dir>/thinking/` at start. The six wavs are **not in git yet** — GitHub refuses LFS
+  uploads to a public fork, so by the owner's decision they stay untracked (the `*.wav`
+  negation in `.gitignore` lets a later `git add` take them) and a clean clone does not build
+  until they are copied from `dump/pulsar-0.9.0/satellite/crates/pulsar/assets/` into
+  `crates/pulsar-max/assets/`; their
+  urls go to the dialog through `set_thinking_cues`.
 - **Ring.** `max-core/src/led_fx.rs`, `ambient.rs` and `music_spectrum.rs` are ported from
   upstream pulsar v0.9.0 with the rule: code as upstream, golden frames bit-exact, `mul_add` kept —
   `led_fx.rs` the ring and panel effects and the music styles, `ambient.rs` the `AmbientDimmer`

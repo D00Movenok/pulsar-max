@@ -48,13 +48,17 @@ fn channel_of(s: &str) -> Option<Channel> {
     }
 }
 
+/// False when a URL cannot travel in one tab-separated line.
+fn framing_ok(urls: &[String]) -> bool {
+    !urls.is_empty()
+        && urls
+            .iter()
+            .all(|u| !u.is_empty() && !u.contains(['\t', '\n', '\r']))
+}
+
 /// None when a URL cannot travel in one tab-separated line.
 pub fn play_line(id: PlayId, ch: Channel, urls: &[String]) -> Option<String> {
-    if urls.is_empty()
-        || urls
-            .iter()
-            .any(|u| u.is_empty() || u.contains(['\t', '\n', '\r']))
-    {
+    if !framing_ok(urls) {
         return None;
     }
     Some(format!(
@@ -63,6 +67,38 @@ pub fn play_line(id: PlayId, ch: Channel, urls: &[String]) -> Option<String> {
         channel_name(ch),
         urls.join("\t")
     ))
+}
+
+/// `play` for a sound that only plays on an idle channel; the helper answers `done` either way.
+pub fn cue_line(id: PlayId, ch: Channel, urls: &[String]) -> Option<String> {
+    if !framing_ok(urls) {
+        return None;
+    }
+    Some(format!(
+        "cue\t{}\t{}\t{}",
+        id.0,
+        channel_name(ch),
+        urls.join("\t")
+    ))
+}
+
+/// Like `play_line`, but the helper decodes and amplifies the track itself (its own PCM
+/// output) — the path for an answer gain above 0 dB.
+pub fn pcm_line(id: PlayId, ch: Channel, urls: &[String]) -> Option<String> {
+    if !framing_ok(urls) {
+        return None;
+    }
+    Some(format!(
+        "pcm\t{}\t{}\t{}",
+        id.0,
+        channel_name(ch),
+        urls.join("\t")
+    ))
+}
+
+/// The answer gain of one track, in millibels.
+pub fn boost_line(id: PlayId, ch: Channel, mb: i32) -> String {
+    format!("boost\t{}\t{}\t{}", channel_name(ch), id.0, mb)
 }
 
 pub fn simple_line(command: &str, ch: Channel) -> String {
@@ -81,10 +117,11 @@ fn clamp01(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
-/// The id a `play_line` carries, so a command that never reached the helper can be failed.
+/// The id a `play_line`, a `cue_line` or a `pcm_line` carries, so a command that never reached
+/// the helper can be failed.
 pub fn play_id_of(line: &str) -> Option<PlayId> {
     let mut f = line.split('\t');
-    (f.next() == Some("play")).then_some(())?;
+    matches!(f.next(), Some("play") | Some("cue") | Some("pcm")).then_some(())?;
     f.next()?.parse().ok().map(PlayId)
 }
 
@@ -164,10 +201,72 @@ mod tests {
     }
 
     #[test]
-    fn play_id_only_from_play_commands() {
+    fn pcm_line_matches_play_line() {
+        assert_eq!(
+            pcm_line(PlayId(7), Channel::Announce, &urls(&["u"])).as_deref(),
+            Some("pcm\t7\tannounce\tu")
+        );
+        let line = pcm_line(
+            PlayId(7),
+            Channel::Announce,
+            &urls(&["http://a/1.mp3", "file:///b.wav"]),
+        );
+        assert_eq!(
+            line.as_deref(),
+            Some("pcm\t7\tannounce\thttp://a/1.mp3\tfile:///b.wav")
+        );
+        assert_eq!(play_id_of(&line.unwrap()), Some(PlayId(7)));
+        assert_eq!(pcm_line(PlayId(1), Channel::Music, &[]), None);
+        assert_eq!(pcm_line(PlayId(1), Channel::Music, &urls(&[""])), None);
+        assert_eq!(pcm_line(PlayId(1), Channel::Music, &urls(&["a\tb"])), None);
+        assert_eq!(pcm_line(PlayId(1), Channel::Music, &urls(&["a\nb"])), None);
+    }
+
+    #[test]
+    fn boost_line_carries_channel_id_and_mb() {
+        assert_eq!(
+            boost_line(PlayId(7), Channel::Announce, -600),
+            "boost\tannounce\t7\t-600"
+        );
+    }
+
+    #[test]
+    fn cue_line_matches_play_line() {
+        let line = cue_line(
+            PlayId(7),
+            Channel::Announce,
+            &urls(&["http://a/1.mp3", "file:///b.wav"]),
+        );
+        assert_eq!(
+            line.as_deref(),
+            Some("cue\t7\tannounce\thttp://a/1.mp3\tfile:///b.wav")
+        );
+        assert_eq!(cue_line(PlayId(1), Channel::Music, &[]), None);
+        assert_eq!(cue_line(PlayId(1), Channel::Music, &urls(&[""])), None);
+        assert_eq!(cue_line(PlayId(1), Channel::Music, &urls(&["a\tb"])), None);
+        assert_eq!(cue_line(PlayId(1), Channel::Music, &urls(&["a\nb"])), None);
+    }
+
+    #[test]
+    fn boost_and_cue_are_not_events() {
+        assert_eq!(parse_event("boost\tmusic\t7\t-600"), None);
+        assert_eq!(parse_event("cue\t7\tmusic\thttp://a"), None);
+    }
+
+    #[test]
+    fn play_id_only_from_play_cue_and_pcm_commands() {
         assert_eq!(play_id_of("stop\tmusic"), None);
         assert_eq!(play_id_of("play\tx\tmusic\tu"), None);
         assert_eq!(play_id_of("play"), None);
+        assert_eq!(play_id_of("cue\t4\tmusic\tu"), Some(PlayId(4)));
+        assert_eq!(play_id_of("cue\tx\tmusic\tu"), None);
+    }
+
+    #[test]
+    fn play_id_of_reads_pcm_too() {
+        assert_eq!(play_id_of("pcm\t4\tmusic\tu"), Some(PlayId(4)));
+        assert_eq!(play_id_of("pcm"), None);
+        assert_eq!(play_id_of("pcm\tx\tmusic\tu"), None);
     }
 
     #[test]

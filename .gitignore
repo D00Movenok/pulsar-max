@@ -16,6 +16,8 @@
 *.tflite
 *.npy
 spotter.json
+# The thinking sounds the daemon embeds are upstream's sources, not station recordings.
+!crates/pulsar-max/assets/*.wav
 
 .DS_Store
 .idea/

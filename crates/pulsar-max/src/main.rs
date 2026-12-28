@@ -47,6 +47,7 @@ use max_core::clock::{Face, Format};
 use max_core::dialog::Sounds;
 use max_core::lux::SENSOR_NAME;
 use max_core::screen::Viz;
+use max_core::thinking;
 use max_core::wifi::rssi_dbm;
 use max_wake::command::CommandSpotter;
 use max_wake::spotter::Spotter;
@@ -63,6 +64,7 @@ const BUILD_TIME: &str = match option_env!("PULSAR_MAX_BUILD_TIME") {
 };
 const DEFAULT_DATA_DIR: &str = "/data/pulsar-max";
 const API_PORT: u16 = 6053;
+const ARBITER_PORT: u16 = 6054;
 pub(crate) const ESPHOME_SERVICE: &str = "_esphomelib._tcp";
 const SENDSPIN_PORT: u16 = 8928;
 const SENDSPIN_SERVICE: &str = "_sendspin._tcp";
@@ -201,6 +203,10 @@ async fn run(data_dir: &Path) -> u8 {
             .iter()
             .map(|&s| s.to_owned())
             .collect(),
+        thinking_sounds: thinking::Sound::all()
+            .iter()
+            .map(|s| s.label().to_owned())
+            .collect(),
         has_clock: true,
         clock_faces: Face::all().map(|f| f.label().to_owned()).collect(),
         clock_formats: Format::all().map(|f| f.label().to_owned()).collect(),
@@ -264,6 +270,9 @@ async fn run(data_dir: &Path) -> u8 {
     };
 
     let dex = helper::dex_path();
+    // Spawned whatever the «Nearest station answers» switch says: the switch gates claiming,
+    // not the socket; a failed bind is logged by the library and the station answers alone.
+    let (arbiter, mut arbiter_events) = pulsar_lan::arbiter::spawn(name.clone(), ARBITER_PORT);
     let sounds = sounds(data_dir);
     let (player, mut player_events) = player::spawn(dex.clone());
     // A server gets the volume at connect: start with STREAM_MUSIC, not a placeholder.
@@ -304,6 +313,8 @@ async fn run(data_dir: &Path) -> u8 {
     let (_input, mut keys) = input::spawn();
     let mut ctl = Controller::new(api, player, mdns, sounds, wake, ring, sendspin, settings);
     ctl.set_screen(screen);
+    ctl.set_arbiter(Some(arbiter));
+    ctl.set_thinking_cues(thinking_cues(data_dir));
     for ev in early_player {
         ctl.on_player(ev);
     }
@@ -329,6 +340,7 @@ async fn run(data_dir: &Path) -> u8 {
                 }
             }
             Some(ev) = player_events.recv() => ctl.on_player(ev),
+            Some(ev) = arbiter_events.recv() => ctl.on_arbitration(ev),
             Some(chunk) = audio.recv() => ctl.on_audio(chunk),
             Some(ev) = spot_events.recv() => match ev {
                 SpotEvent::Wake { end } => ctl.on_wake(end),
@@ -494,6 +506,54 @@ fn sounds(data_dir: &Path) -> Sounds {
         timer,
         volume: stock("volume_change.wav"),
     }
+}
+
+/// The thinking sounds the binary embeds, written into `<data dir>/thinking` for the player:
+/// a missing file or one of another length is rewritten, a failed write leaves that option
+/// without a cue (warned once).
+fn thinking_cues(data_dir: &Path) -> Vec<(thinking::Sound, String)> {
+    const WAVS: &[(thinking::Sound, &[u8])] = &[
+        (
+            thinking::Sound::Triplet,
+            include_bytes!("../assets/thinking-cue.wav"),
+        ),
+        (
+            thinking::Sound::Knock,
+            include_bytes!("../assets/thinking-knock.wav"),
+        ),
+        (
+            thinking::Sound::Bamboo,
+            include_bytes!("../assets/thinking-bamboo.wav"),
+        ),
+        (
+            thinking::Sound::Radar,
+            include_bytes!("../assets/thinking-radar.wav"),
+        ),
+        (
+            thinking::Sound::Pixel,
+            include_bytes!("../assets/thinking-pixel.wav"),
+        ),
+        (
+            thinking::Sound::Rise,
+            include_bytes!("../assets/thinking-rise.wav"),
+        ),
+    ];
+    let dir = data_dir.join("thinking");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        warn!("{}: {e}", dir.display());
+        return Vec::new();
+    }
+    let mut cues = Vec::new();
+    for (sound, bytes) in WAVS {
+        let path = dir.join(sound.file());
+        let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
+        if !fresh && let Err(e) = std::fs::write(&path, bytes) {
+            warn!("{}: {e}", path.display());
+            continue;
+        }
+        cues.push((*sound, path.to_string_lossy().into_owned()));
+    }
+    cues
 }
 
 /// pulsar's teardown watchdog; here it also returns the microphone to io.sdk, which a hung

@@ -59,6 +59,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unsent_pcm_command_fails_its_play_only() {
+        let mut f = InFlight::default();
+        f.start(PlayId(5));
+        assert_eq!(
+            f.fail_unsent("pcm\t5\tannounce\thttp://a"),
+            Some(done(5, false))
+        );
+        assert_eq!(f.fail_unsent("pcm\t5\tannounce\thttp://a"), None);
+    }
+
+    #[test]
     fn helper_death_fails_every_open_play_and_late_answers_are_dropped() {
         let mut f = InFlight::default();
         for id in [3, 1, 2] {
@@ -80,5 +91,10 @@ mod tests {
             Some(done(4, false))
         );
         assert_eq!(f.fail_unsent("play\t4\tmusic\thttp://a"), None);
+        f.start(PlayId(5));
+        assert_eq!(
+            f.fail_unsent("cue\t5\tannounce\thttp://a"),
+            Some(done(5, false))
+        );
     }
 }

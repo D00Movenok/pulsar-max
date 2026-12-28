@@ -4,6 +4,7 @@ use crate::commands::{
     COMMAND_AFTER_WAKE_MS, MusicAction, VoiceCommand, command_allowed, stt_stop, stt_volume,
 };
 use crate::speech_numbers::{CLOCK_GRACE_MS, SpeechDisplay, clock_text};
+use crate::thinking::{PERIOD_MS, Sound, Thinking};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Va {
@@ -68,6 +69,10 @@ pub enum Timer {
     /// The answer's playback got no track length within the grace: the numbers fall back to
     /// wall time.
     SpeechClock,
+    /// The repeating thinking-cue tick.
+    ThinkingCue,
+    /// The block on commands after losing the wake arbitration.
+    CommandBlock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +113,9 @@ pub trait Effects {
     fn set_streaming(&mut self, on: bool);
     /// The superseded play still gets `on_play_done(id, false)`.
     fn play(&mut self, ch: Channel, urls: Vec<String>) -> PlayId;
+    /// The answer through the helper's own PCM output — for a gain above 0 dB that a player
+    /// cannot multiply; only `play_tts` picks it.
+    fn play_pcm(&mut self, ch: Channel, urls: Vec<String>) -> PlayId;
     fn stop_play(&mut self, ch: Channel);
     fn arm(&mut self, timer: Timer, ms: u64);
     fn cancel(&mut self, timer: Timer);
@@ -121,6 +129,13 @@ pub trait Effects {
     /// The numbers layer goes off at once (a cancel); `speech_number("")` keeps the stock's
     /// roll-out.
     fn speech_number_gone(&mut self);
+    /// The multiplier for the answer's track only: minus is player gain, plus the helper's
+    /// enhancer. Never for earcons, announcements or the ring.
+    fn speech_boost(&mut self, id: PlayId, mb: i32);
+    /// Plays only when the announce channel is free; the id answers anyway.
+    fn play_cue(&mut self, urls: Vec<String>) -> PlayId;
+    /// A like or dislike of the Sendspin stream, as HA's `VoiceCommand` event.
+    fn voice_command(&mut self, name: &str);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +146,8 @@ pub enum CommandOutcome {
     /// "стоп" in a dialog past the window.
     InDialog,
     PartOfRequest,
+    /// A word after the wake word that pulsar leaves to Assist: «играй», «продолжи», the ratings.
+    ToAssist,
     NotForThisStation,
     MicOff,
 }
@@ -222,15 +239,39 @@ impl Followup {
 
 #[derive(Clone, Copy, Debug)]
 enum Pending {
-    Tts { dialog: u64 },
-    Earcon { seq: u64 },
-    Announce { conv: bool, seq: u64 },
-    MediaAnnounce { seq: u64 },
-    Ring { cycle: u64 },
+    Tts {
+        dialog: u64,
+    },
+    Earcon {
+        seq: u64,
+    },
+    Announce {
+        conv: bool,
+        seq: u64,
+    },
+    MediaAnnounce {
+        seq: u64,
+    },
+    Ring {
+        cycle: u64,
+    },
+    /// The thinking cue played through the free-channel `cue` command.
+    Cue,
 }
 
 /// Port of pulsar's controller/voice.rs and controller/logic.rs (tag v0.6.1; the answer's
 /// numbers and the quiet end of a run HA closes itself are from v0.9.0).
+/// What a wake word does now, for the controller's arbitration before the dialog starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeArbitration {
+    /// No claim: the word is the same request as the running dialog, or the microphones are off.
+    NoClaim,
+    /// The timer rings: the word only stops it; a busy claim keeps the peers quiet.
+    StopRing,
+    /// The word may start a dialog; `busy` — the station speaks or announces now.
+    Dialog { busy: bool },
+}
+
 pub struct Dialog {
     phase: Phase,
     followup_s: u32,
@@ -274,6 +315,19 @@ pub struct Dialog {
     speech_track: Option<(String, u32)>,
     spoken_numbers: bool,
     hour12: bool,
+    /// The station's media mute: it holds the cue ticks back.
+    muted: bool,
+    /// A wake claim is awaiting the arbitration's decision.
+    arbitrating: bool,
+    /// The block after losing an arbitration; a new dialog takes it off.
+    commands_blocked: bool,
+    /// The Assist answer's gain in dB, −12..12.
+    assist_gain_db: i32,
+    /// The cue wav per select option; a sound without an entry never plays.
+    cues: Vec<(Sound, String)>,
+    thinking: Thinking,
+    /// The cue play whose end the dialog awaits; a replaced cue's late `done` is not it.
+    cue: Option<PlayId>,
 }
 
 impl Dialog {
@@ -311,6 +365,13 @@ impl Dialog {
             speech_track: None,
             spoken_numbers: false,
             hour12: false,
+            muted: false,
+            arbitrating: false,
+            commands_blocked: false,
+            assist_gain_db: 0,
+            cues: Vec::new(),
+            thinking: Thinking::default(),
+            cue: None,
         }
     }
 
@@ -344,6 +405,64 @@ impl Dialog {
         }
         self.spoken_numbers = on;
         self.hour12 = hour12;
+    }
+
+    /// The «Assist response gain» slider, in dB; the running answer gets the new multiplier at
+    /// once, the next one at its `play_tts`.
+    pub fn set_assist_gain(&mut self, db: i32, fx: &mut impl Effects) {
+        self.assist_gain_db = db;
+        if self.phase == Phase::Speaking
+            && let Some((id, _)) = self
+                .pending
+                .iter()
+                .find(|(_, p)| matches!(p, Pending::Tts { dialog } if *dialog == self.dialog))
+        {
+            fx.speech_boost(*id, db * 100);
+        }
+    }
+
+    /// The station's media mute; only the cue ticks consult it here.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
+    /// A wake claim awaits the arbitration's decision; no cue starts meanwhile.
+    pub fn set_arbitrating(&mut self, on: bool) {
+        self.arbitrating = on;
+    }
+
+    /// The cue wav per select option, as `<url>` per sound.
+    pub fn set_thinking_cues(&mut self, cues: Vec<(Sound, String)>) {
+        self.cues = cues;
+    }
+
+    /// The saved selection at startup: it takes force without a preview.
+    pub fn restore_thinking_sound(&mut self, sound: Sound) {
+        self.thinking.set(sound, true);
+    }
+
+    /// The «Thinking sound» select: a change outside a request plays its preview once, during
+    /// a request the next tick uses the new sound, and `Off` ends the repeats.
+    pub fn set_thinking_sound(&mut self, sound: Sound, fx: &mut impl Effects) {
+        if sound == self.thinking.selected() {
+            return;
+        }
+        let in_request = self.phase != Phase::Idle;
+        let preview = self.thinking.set(sound, in_request);
+        if sound == Sound::Off || (!in_request && self.thinking.playing()) {
+            self.stop_thinking(fx);
+        }
+        if preview && self.cue_allowed() {
+            self.start_cue(sound, fx);
+        }
+        // The preview ducks like the cue; a change must not release the duck between them.
+        self.update_duck(fx);
+    }
+
+    /// The 2.5 s block of the station that lost the wake arbitration.
+    pub fn block_commands(&mut self, ms: u64, fx: &mut impl Effects) {
+        self.commands_blocked = true;
+        fx.arm(Timer::CommandBlock, ms);
     }
 
     pub fn button(&mut self, fx: &mut impl Effects) {
@@ -383,6 +502,24 @@ impl Dialog {
         self.start(phrase, fx)
     }
 
+    /// For the controller's wake arbitration: a claim is made only for a word that may start a
+    /// dialog, on the conditions `wake` itself uses — plus a claim already awaiting its decision.
+    pub fn wake_arbitration(&self, fx: &impl Effects) -> WakeArbitration {
+        if self.timer_ringing && self.mic_enabled {
+            WakeArbitration::StopRing
+        } else if self.arbitrating
+            || matches!(self.phase, Phase::Listening | Phase::Processing)
+            || !self.mic_enabled
+            || !fx.voice_subscribed()
+        {
+            WakeArbitration::NoClaim
+        } else {
+            WakeArbitration::Dialog {
+                busy: self.phase == Phase::Speaking || self.announcing,
+            }
+        }
+    }
+
     pub fn on_va(&mut self, ev: Va, data: &HashMap<String, String>, fx: &mut impl Effects) {
         let get = |k: &str| data.get(k).map_or("", String::as_str);
         if !self.run.accept(ev) {
@@ -417,6 +554,10 @@ impl Dialog {
                 if self.phase == Phase::Listening {
                     self.stop_streaming(fx);
                 }
+                // The repeats arm only for a sound chosen before the request began.
+                if self.thinking.intent_start() {
+                    fx.arm(Timer::ThinkingCue, PERIOD_MS);
+                }
             }
             Va::IntentProgress => {
                 if get("tts_start_streaming") == "1" {
@@ -440,6 +581,7 @@ impl Dialog {
                 self.play_tts(fx);
             }
             Va::Error => {
+                self.stop_thinking(fx);
                 self.stop_streaming(fx);
                 let code = get("code");
                 let silent_followup =
@@ -453,6 +595,7 @@ impl Dialog {
                 }
             }
             Va::RunEnd => {
+                self.stop_thinking(fx);
                 self.stop_streaming(fx);
                 if !self.tts_played {
                     // A quiet end of a follow-up turn reads the queue on; an error on the ring
@@ -559,6 +702,19 @@ impl Dialog {
                     self.update_duck(fx);
                 }
             }
+            Pending::Cue => {
+                if self.cue != Some(id) {
+                    // A sample the next one replaced reports its cut late: it ended long ago.
+                    return;
+                }
+                self.cue = None;
+                self.thinking.sound_ended(ok);
+                if !self.thinking.armed() {
+                    // The failed start (or Off) cancelled the repeats, as upstream does.
+                    fx.cancel(Timer::ThinkingCue);
+                }
+                self.update_duck(fx);
+            }
             Pending::Announce { conv, seq } => {
                 fx.announce_finished(ok);
                 if seq == self.announce_seq {
@@ -643,6 +799,23 @@ impl Dialog {
                     self.show_speech_number(change, fx);
                 }
             }
+            Timer::ThinkingCue => {
+                let blocked = self.muted
+                    || self.announcing
+                    || self.timer_ringing
+                    || self.closing_earcon
+                    || self.arbitrating
+                    || self.thinking.playing()
+                    || self.phase != Phase::Processing;
+                if let Some(sound) = self.thinking.tick(blocked) {
+                    self.start_cue(sound, fx);
+                }
+                // Blocked and busy ticks retry: the repeats stay armed until something ends.
+                if self.thinking.armed() {
+                    fx.arm(Timer::ThinkingCue, PERIOD_MS);
+                }
+            }
+            Timer::CommandBlock => self.commands_blocked = false,
         }
         self.update_ui(fx);
     }
@@ -693,23 +866,36 @@ impl Dialog {
         }
     }
 
-    /// A word of the command spotter. pulsar's arbitration paths are left out: there is no
-    /// arbiter here.
+    /// A word of the command spotter. pulsar's arbitration of commands (its Bluetooth windows) is
+    /// left out; the wake arbiter and the loser's block live in the controller that calls this.
     pub fn command(
         &mut self,
         c: VoiceCommand,
         owns_music: bool,
+        sendspin_streaming: bool,
         fx: &mut impl Effects,
     ) -> CommandOutcome {
         if !self.mic_enabled {
             return CommandOutcome::MicOff;
         }
+        if self.commands_blocked {
+            return CommandOutcome::NotForThisStation;
+        }
         let after_wake = self.after_wake();
         let in_dialog = self.in_run() && !after_wake;
         let sounding = self.phase == Phase::Speaking || self.announcing || self.timer_ringing;
-        if !command_allowed(c, after_wake, in_dialog, sounding, owns_music) {
+        if !command_allowed(
+            c,
+            after_wake,
+            in_dialog,
+            owns_music,
+            sounding,
+            sendspin_streaming,
+        ) {
             return if in_dialog {
                 CommandOutcome::PartOfRequest
+            } else if after_wake {
+                CommandOutcome::ToAssist
             } else {
                 CommandOutcome::NotForThisStation
             };
@@ -727,6 +913,13 @@ impl Dialog {
             }),
             VoiceCommand::Next => fx.music(MusicAction::Next),
             VoiceCommand::Prev => fx.music(MusicAction::Prev),
+            VoiceCommand::Like | VoiceCommand::Dislike => {
+                fx.voice_command(if c == VoiceCommand::Like {
+                    "like"
+                } else {
+                    "dislike"
+                });
+            }
         }
         self.update_ui(fx);
         if after_wake {
@@ -837,6 +1030,11 @@ impl Dialog {
         self.tts_url.clear();
         self.tts_played = false;
         self.followup = Followup::default();
+        // Upstream's start_pipeline stops the repeats before the request and lets a lost
+        // arbitration answer the next wake.
+        self.stop_thinking(fx);
+        self.thinking.begin_request();
+        self.commands_blocked = false;
         self.update_duck(fx);
         if earcon && let Some(url) = self.sounds.start.clone() {
             fx.play(Channel::Announce, vec![url]);
@@ -873,13 +1071,23 @@ impl Dialog {
         if self.tts_played || self.tts_url.is_empty() {
             return;
         }
+        // The answer replaces the cue on the channel: the repeats end, the sounding cue stays
+        // until its own done or the replacement cuts it.
+        fx.cancel(Timer::ThinkingCue);
+        self.cue = None;
+        self.thinking.stop();
         // pulsar forwards audio only while LISTENING; here streaming is the only gate.
         if self.phase == Phase::Listening {
             self.stop_streaming(fx);
         }
         self.tts_played = true;
         self.phase = Phase::Speaking;
-        let id = fx.play(Channel::Announce, vec![self.tts_url.clone()]);
+        let id = if self.assist_gain_db > 0 {
+            fx.play_pcm(Channel::Announce, vec![self.tts_url.clone()])
+        } else {
+            fx.play(Channel::Announce, vec![self.tts_url.clone()])
+        };
+        fx.speech_boost(id, self.assist_gain_db * 100);
         self.pending.insert(
             id,
             Pending::Tts {
@@ -923,6 +1131,7 @@ impl Dialog {
     }
 
     fn end_interaction(&mut self, keep_numbers: bool, fx: &mut impl Effects) {
+        self.stop_thinking(fx);
         fx.cancel(Timer::FollowupWait);
         if (self.run.run_active || self.run.awaiting_run_start) && !self.stop_sent {
             fx.stop_run();
@@ -1090,8 +1299,52 @@ impl Dialog {
             self.phase != Phase::Idle
                 || self.announcing
                 || self.timer_ringing
-                || self.closing_earcon,
+                || self.closing_earcon
+                || self.thinking.playing(),
         );
+    }
+
+    /// Upstream's `stop_thinking_sound`: the repeats end and a sounding cue is cut — by id
+    /// there, by the channel here, but only when no other play (an earcon, an answer) still
+    /// holds the channel.
+    fn stop_thinking(&mut self, fx: &mut impl Effects) {
+        fx.cancel(Timer::ThinkingCue);
+        self.cue = None;
+        if self.thinking.playing() && !self.pending.values().any(|p| !matches!(p, Pending::Cue)) {
+            fx.stop_play(Channel::Announce);
+        }
+        self.thinking.stop();
+    }
+
+    /// A cue needs the idle phase and a free, unmuted, unarbitrated station, as upstream's
+    /// `Cue::allowed` does for the preview.
+    fn cue_allowed(&self) -> bool {
+        self.phase == Phase::Idle
+            && !self.muted
+            && !self.announcing
+            && !self.timer_ringing
+            && !self.closing_earcon
+            && !self.arbitrating
+            && !self.thinking.playing()
+    }
+
+    fn start_cue(&mut self, sound: Sound, fx: &mut impl Effects) {
+        let Some(url) = self
+            .cues
+            .iter()
+            .find(|(s, _)| *s == sound)
+            .map(|(_, url)| url.clone())
+        else {
+            // Upstream cancels the repeats when the cue cannot start at all.
+            fx.cancel(Timer::ThinkingCue);
+            self.thinking.stop();
+            return;
+        };
+        let id = fx.play_cue(vec![url]);
+        self.pending.insert(id, Pending::Cue);
+        self.cue = Some(id);
+        self.thinking.play_started(sound);
+        self.update_duck(fx);
     }
 
     fn ring_timer(&mut self, fx: &mut impl Effects) {
@@ -1149,6 +1402,7 @@ mod tests {
         AnnounceFinished(bool),
         Streaming(bool),
         Play(Channel, Vec<String>),
+        Pcm(Channel, Vec<String>),
         StopPlay(Channel),
         Arm(Timer, u64),
         Cancel(Timer),
@@ -1157,6 +1411,9 @@ mod tests {
         Music(MusicAction),
         SpeechNumber(String),
         SpeechGone,
+        Boost(PlayId, i32),
+        Cue(String),
+        VoiceCommand(String),
     }
 
     struct Fx {
@@ -1215,6 +1472,16 @@ mod tests {
                 .iter()
                 .filter_map(|c| match c {
                     Call::Play(ch, urls) => Some((*ch, urls.clone())),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn pcms(&self) -> Vec<(Channel, Vec<String>)> {
+            self.calls
+                .iter()
+                .filter_map(|c| match c {
+                    Call::Pcm(ch, urls) => Some((*ch, urls.clone())),
                     _ => None,
                 })
                 .collect()
@@ -1291,11 +1558,53 @@ mod tests {
                 .filter(|c| matches!(c, Call::Arm(t, _) if *t == timer))
                 .count()
         }
+
+        fn boosts(&self) -> Vec<(PlayId, i32)> {
+            self.calls
+                .iter()
+                .filter_map(|c| match c {
+                    Call::Boost(id, mb) => Some((*id, *mb)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn cues(&self) -> Vec<String> {
+            self.calls
+                .iter()
+                .filter_map(|c| match c {
+                    Call::Cue(url) => Some(url.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn voice_commands(&self) -> Vec<&str> {
+            self.calls
+                .iter()
+                .filter_map(|c| match c {
+                    Call::VoiceCommand(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
     }
 
     impl Effects for Fx {
         fn voice_subscribed(&self) -> bool {
             self.subscribed
+        }
+        fn speech_boost(&mut self, id: PlayId, mb: i32) {
+            self.calls.push(Call::Boost(id, mb));
+        }
+        fn play_cue(&mut self, urls: Vec<String>) -> PlayId {
+            self.plays += 1;
+            let url = urls.into_iter().next().unwrap_or_default();
+            self.calls.push(Call::Cue(url));
+            PlayId(self.plays)
+        }
+        fn voice_command(&mut self, name: &str) {
+            self.calls.push(Call::VoiceCommand(name.to_owned()));
         }
         fn speech_number(&mut self, text: &str) {
             self.calls.push(Call::SpeechNumber(text.to_owned()));
@@ -1323,6 +1632,11 @@ mod tests {
         fn play(&mut self, ch: Channel, urls: Vec<String>) -> PlayId {
             self.plays += 1;
             self.calls.push(Call::Play(ch, urls));
+            PlayId(self.plays)
+        }
+        fn play_pcm(&mut self, ch: Channel, urls: Vec<String>) -> PlayId {
+            self.plays += 1;
+            self.calls.push(Call::Pcm(ch, urls));
             PlayId(self.plays)
         }
         fn stop_play(&mut self, ch: Channel) {
@@ -1453,7 +1767,21 @@ mod tests {
         }
 
         fn cmd(&mut self, c: VoiceCommand, owns_music: bool) -> CommandOutcome {
-            self.d.command(c, owns_music, &mut self.fx)
+            self.cmd_ss(c, owns_music, false)
+        }
+
+        fn cmd_ss(
+            &mut self,
+            c: VoiceCommand,
+            owns_music: bool,
+            sendspin_streaming: bool,
+        ) -> CommandOutcome {
+            self.d
+                .command(c, owns_music, sendspin_streaming, &mut self.fx)
+        }
+
+        fn think(&mut self, sound: Sound) {
+            self.d.set_thinking_sound(sound, &mut self.fx);
         }
 
         fn stt(&mut self, text: &str) {
@@ -1517,6 +1845,15 @@ mod tests {
             self.ev(Va::TtsEnd, &[]);
             assert_eq!(self.phase(), Phase::Speaking);
             self.fx.last_play()
+        }
+
+        /// `speaking` with the assist gain at `db` from before the request.
+        fn speaking_at(db: i32, continue_conversation: bool) -> (Self, PlayId) {
+            let mut r = Self::new(5);
+            r.d.set_assist_gain(db, &mut r.fx);
+            assert!(r.start(""));
+            let tts = r.answer(true, continue_conversation);
+            (r, tts)
         }
 
         fn speaking(followup_s: u32, continue_conversation: bool) -> (Self, PlayId) {
@@ -3127,6 +3464,46 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_word_claims_only_when_it_may_start_a_dialog() {
+        let mut r = Rig::new(5);
+        assert_eq!(
+            r.d.wake_arbitration(&r.fx),
+            WakeArbitration::Dialog { busy: false }
+        );
+        r.fx.subscribed = false;
+        assert_eq!(
+            r.d.wake_arbitration(&r.fx),
+            WakeArbitration::NoClaim,
+            "without the voice pipeline the word cannot start a dialog"
+        );
+        r.fx.subscribed = true;
+        r.d.set_arbitrating(true);
+        assert_eq!(
+            r.d.wake_arbitration(&r.fx),
+            WakeArbitration::NoClaim,
+            "a claim already awaits its decision"
+        );
+        r.d.set_arbitrating(false);
+        assert!(r.start(""));
+        assert_eq!(r.d.wake_arbitration(&r.fx), WakeArbitration::NoClaim);
+        let mut r = Rig::new(5);
+        let _ann = r.announce(true);
+        assert_eq!(
+            r.d.wake_arbitration(&r.fx),
+            WakeArbitration::Dialog { busy: true }
+        );
+        let (r, _) = Rig::ringing();
+        assert_eq!(r.d.wake_arbitration(&r.fx), WakeArbitration::StopRing);
+        let (mut r, _) = Rig::speaking(5, true);
+        assert_eq!(
+            r.d.wake_arbitration(&r.fx),
+            WakeArbitration::Dialog { busy: true }
+        );
+        r.d.set_mic_enabled(false, &mut r.fx);
+        assert_eq!(r.d.wake_arbitration(&r.fx), WakeArbitration::NoClaim);
+    }
+
+    #[test]
     fn wake_stops_a_ring_that_started_during_the_dialog() {
         let mut r = Rig::loud();
         r.run_started();
@@ -3359,6 +3736,9 @@ mod tests {
             VoiceCommand::Quieter => MusicAction::Volume { up: false, click },
             VoiceCommand::Next => MusicAction::Next,
             VoiceCommand::Prev => MusicAction::Prev,
+            VoiceCommand::Like | VoiceCommand::Dislike => {
+                unreachable!("the ratings fire events, not music actions")
+            }
         }
     }
 
@@ -3445,6 +3825,13 @@ mod tests {
                     r.ev(Va::SttEnd, &[]);
                 }
                 r.clear();
+                if c == VoiceCommand::Resume {
+                    // pulsar v0.9.0: «играй» after the wake word stays part of Assist's request.
+                    assert_eq!(r.cmd(c, true), CommandOutcome::ToAssist, "{c:?}");
+                    assert!(r.fx.calls.is_empty(), "{c:?}");
+                    assert!(r.d.after_wake(), "{c:?}: the run goes on");
+                    continue;
+                }
                 assert_eq!(r.cmd(c, false), CommandOutcome::AfterWake, "{c:?}");
                 r.assert_ended();
                 assert_eq!(r.fx.stops(), 1);
@@ -4434,5 +4821,434 @@ mod tests {
         assert_eq!(r.fx.numbers(), ["21°C", ""]);
         r.wall();
         assert_eq!(r.fx.numbers(), ["21°C", "", "25"]);
+    }
+
+    impl Rig {
+        /// Off plus the two sounds the cue tests switch between.
+        fn with_cues() -> Self {
+            let mut r = Self::new(5);
+            r.d.set_thinking_cues(vec![
+                (Sound::Triplet, TRIPLET.into()),
+                (Sound::Knock, KNOCK.into()),
+            ]);
+            r
+        }
+    }
+
+    const TRIPLET: &str = "/data/thinking/thinking-cue.wav";
+    const KNOCK: &str = "/data/thinking/thinking-knock.wav";
+
+    #[test]
+    fn the_answer_gets_its_boost_right_after_the_play() {
+        let (r, tts) = Rig::speaking(5, false);
+        assert_eq!(r.fx.boosts(), [(tts, 0)], "even at 0 dB the boost goes out");
+        assert!(
+            r.fx.index(&Call::Play(Channel::Announce, vec![URL.into()]))
+                < r.fx.index(&Call::Boost(tts, 0))
+        );
+    }
+
+    #[test]
+    fn the_start_earcon_and_announcements_get_no_boost() {
+        let mut r = Rig::loud();
+        r.button();
+        assert!(r.fx.boosts().is_empty());
+        r.announce(false);
+        assert!(r.fx.boosts().is_empty());
+    }
+
+    #[test]
+    fn moving_the_slider_during_the_answer_boosts_the_playing_track() {
+        let (mut r, tts) = Rig::speaking(5, false);
+        r.clear();
+        r.d.set_assist_gain(6, &mut r.fx);
+        assert_eq!(r.fx.boosts(), [(tts, 600)]);
+        r.d.set_assist_gain(-12, &mut r.fx);
+        assert_eq!(r.fx.boosts(), [(tts, 600), (tts, -1200)]);
+    }
+
+    #[test]
+    fn a_slider_move_before_the_answer_waits_for_its_play() {
+        let mut r = Rig::listening(5);
+        r.d.set_assist_gain(6, &mut r.fx);
+        assert!(r.fx.boosts().is_empty(), "only remembered");
+        let tts = r.answer(true, false);
+        assert_eq!(r.fx.boosts(), [(tts, 600)]);
+    }
+
+    #[test]
+    fn an_answer_with_a_plus_goes_out_as_pcm() {
+        // +1 dB is the smallest plus the entity offers: it takes the path too.
+        for db in [1, 6] {
+            let (r, tts) = Rig::speaking_at(db, false);
+            assert!(r.fx.plays().is_empty(), "{db} dB: the player is bypassed");
+            assert_eq!(
+                r.fx.pcms(),
+                [(Channel::Announce, vec![URL.into()])],
+                "{db} dB"
+            );
+            assert_eq!(r.fx.boosts(), [(tts, db * 100)], "{db} dB");
+            assert!(
+                r.fx.index(&Call::Pcm(Channel::Announce, vec![URL.into()]))
+                    < r.fx.index(&Call::Boost(tts, db * 100)),
+                "{db} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_at_zero_or_minus_goes_out_as_play() {
+        for db in [0, -6] {
+            let (r, tts) = Rig::speaking_at(db, false);
+            assert_eq!(
+                r.fx.plays(),
+                [(Channel::Announce, vec![URL.into()])],
+                "{db} dB"
+            );
+            assert!(r.fx.pcms().is_empty(), "{db} dB");
+            // The boost goes out on the player's path too: 0 dB as is, the minus as millibels.
+            assert_eq!(r.fx.boosts(), [(tts, db * 100)], "{db} dB");
+        }
+    }
+
+    #[test]
+    fn the_pcm_answer_gets_its_boost_live() {
+        let (mut r, tts) = Rig::speaking_at(6, false);
+        assert!(r.fx.plays().is_empty(), "the player is bypassed");
+        assert_eq!(r.fx.pcms(), [(Channel::Announce, vec![URL.into()])]);
+        r.clear();
+        r.d.set_assist_gain(12, &mut r.fx);
+        assert_eq!(r.fx.boosts(), [(tts, 1200)]);
+    }
+
+    #[test]
+    fn a_failed_pcm_answer_ends_like_a_failed_play() {
+        let (mut r, tts) = Rig::speaking_at(6, true);
+        assert!(r.fx.plays().is_empty(), "the player is bypassed");
+        assert_eq!(r.fx.pcms(), [(Channel::Announce, vec![URL.into()])]);
+        r.done(tts, false);
+        r.assert_ended();
+        assert_eq!(r.fx.answers(), vec![false]);
+        assert_eq!(r.fx.runs_started().len(), 1);
+        // A number the failed answer showed goes with it.
+        let mut r = Rig::new(5);
+        r.d.set_assist_gain(6, &mut r.fx);
+        r.d.set_spoken_numbers(true, false, &mut r.fx);
+        assert!(r.start(""));
+        let tts = r.say("5", false);
+        r.playing();
+        r.clock(tts, 1_000);
+        r.at(tts, 0);
+        assert_eq!(r.fx.numbers(), ["5"]);
+        r.done(tts, false);
+        assert!(r.fx.gone(), "a failed answer drops the number too");
+        assert_eq!(r.fx.armed(Timer::SpeechNumber), None);
+    }
+
+    #[test]
+    fn the_boost_of_a_past_answer_does_not_follow_the_next_sound() {
+        // The replaced answer still holds a pending play until its done, but the boost belongs
+        // to the dialog's own answer only.
+        let (mut r, old) = Rig::speaking(5, true);
+        assert!(r.start("again"));
+        r.clear();
+        r.d.set_assist_gain(6, &mut r.fx);
+        assert!(r.fx.boosts().is_empty());
+        r.done(old, false);
+
+        let (mut r, tts) = Rig::speaking(5, false);
+        r.done(tts, true);
+        r.clear();
+        r.d.set_assist_gain(6, &mut r.fx);
+        assert!(r.fx.boosts().is_empty(), "no answer of this dialog plays");
+    }
+
+    #[test]
+    fn a_sound_chosen_before_the_request_arms_the_cue_and_ticks() {
+        let mut r = Rig::with_cues();
+        r.think(Sound::Triplet);
+        assert_eq!(r.fx.cues(), [TRIPLET], "the preview");
+        r.clear();
+        r.start("");
+        r.ev(Va::RunStart, &[("url", URL)]);
+        r.ev(Va::SttEnd, &[]);
+        r.clear();
+        r.ev(Va::IntentStart, &[]);
+        assert_eq!(r.fx.armed(Timer::ThinkingCue), Some(3_000));
+        r.clear();
+        r.timer(Timer::ThinkingCue);
+        assert_eq!(r.fx.cues(), [TRIPLET], "the first tick");
+        assert_eq!(r.fx.armed(Timer::ThinkingCue), Some(3_000), "re-armed");
+        let cue = r.fx.last_play();
+        r.clear();
+        r.done(cue, true);
+        assert_eq!(r.fx.calls, [Call::Duck(true)], "the repeats go on");
+        r.timer(Timer::ThinkingCue);
+        assert_eq!(r.fx.cues(), [TRIPLET], "the repeat");
+    }
+
+    #[test]
+    fn without_a_selection_no_cue_timer_is_armed() {
+        let mut r = Rig::with_cues();
+        r.start("");
+        r.ev(Va::RunStart, &[("url", URL)]);
+        r.ev(Va::SttEnd, &[]);
+        r.clear();
+        r.ev(Va::IntentStart, &[]);
+        assert_eq!(r.fx.armed(Timer::ThinkingCue), None);
+        r.timer(Timer::ThinkingCue);
+        assert!(r.fx.cues().is_empty());
+    }
+
+    #[test]
+    fn a_change_outside_a_request_previews_once() {
+        let mut r = Rig::with_cues();
+        r.think(Sound::Triplet);
+        assert_eq!(r.fx.cues(), [TRIPLET]);
+        r.clear();
+        r.think(Sound::Triplet);
+        assert!(r.fx.calls.is_empty(), "the same option again: nothing");
+        r.clear();
+        r.think(Sound::Knock);
+        assert_eq!(r.fx.cues(), [KNOCK], "each change previews once");
+    }
+
+    #[test]
+    fn a_change_during_processing_takes_over_on_the_next_tick() {
+        let mut r = Rig::with_cues();
+        r.think(Sound::Triplet);
+        r.clear();
+        r.start("");
+        r.ev(Va::RunStart, &[("url", URL)]);
+        r.ev(Va::SttEnd, &[]);
+        r.ev(Va::IntentStart, &[]);
+        r.timer(Timer::ThinkingCue);
+        assert_eq!(r.fx.cues(), [TRIPLET]);
+        let cue = r.fx.last_play();
+        r.clear();
+        r.think(Sound::Knock);
+        assert_eq!(r.fx.calls, [Call::Duck(true)], "no preview mid-request");
+        r.done(cue, true);
+        r.clear();
+        r.timer(Timer::ThinkingCue);
+        assert_eq!(r.fx.cues(), [KNOCK], "the next tick uses the new sound");
+    }
+
+    #[test]
+    fn the_saved_thinking_sound_comes_back_without_a_preview() {
+        let mut r = Rig::new(5);
+        r.d.set_thinking_cues(vec![(Sound::Knock, "knock.wav".to_owned())]);
+        r.d.restore_thinking_sound(Sound::Knock);
+        assert!(r.fx.calls.is_empty());
+        assert_eq!(r.d.thinking.selected(), Sound::Knock);
+    }
+
+    #[test]
+    fn off_takes_the_cue_timer_down_and_cuts_a_preview() {
+        let mut r = Rig::with_cues();
+        r.think(Sound::Triplet);
+        r.clear();
+        r.think(Sound::Off);
+        assert_eq!(r.fx.armed(Timer::ThinkingCue), None);
+        assert_eq!(r.fx.count(&Call::StopPlay(Channel::Announce)), 1);
+        r.timer(Timer::ThinkingCue);
+        assert!(r.fx.cues().is_empty());
+    }
+
+    #[test]
+    fn blocked_ticks_wait_and_keep_the_timer() {
+        let mut r = Rig::with_cues();
+        r.think(Sound::Triplet);
+        r.clear();
+        r.start("");
+        r.ev(Va::RunStart, &[("url", URL)]);
+        r.ev(Va::SttEnd, &[]);
+        r.ev(Va::IntentStart, &[]);
+        r.clear();
+        r.d.set_muted(true);
+        r.timer(Timer::ThinkingCue);
+        assert!(r.fx.cues().is_empty(), "muted");
+        assert_eq!(r.fx.armed(Timer::ThinkingCue), Some(3_000), "kept armed");
+        r.d.set_muted(false);
+        r.timer(Timer::ThinkingCue);
+        assert_eq!(r.fx.cues(), [TRIPLET]);
+    }
+
+    #[test]
+    fn a_replaced_preview_does_not_end_the_one_after_it() {
+        let mut r = Rig::with_cues();
+        r.think(Sound::Triplet);
+        let first = r.fx.last_play();
+        // The next option arrives while the first sample still sounds: it is cut...
+        r.think(Sound::Knock);
+        let second = r.fx.last_play();
+        assert_ne!(first, second);
+        // ...and the helper reports that cut only after the second has begun.
+        r.done(first, false);
+        // The second still sounds: the third option cuts it, or the helper would refuse it.
+        r.clear();
+        r.think(Sound::Triplet);
+        assert_eq!(r.fx.count(&Call::StopPlay(Channel::Announce)), 1);
+        assert!(
+            r.fx.index(&Call::StopPlay(Channel::Announce)) < r.fx.index(&Call::Cue(TRIPLET.into())),
+            "the cut precedes the third sample"
+        );
+        let third = r.fx.last_play();
+        r.done(second, false);
+        assert_eq!(r.fx.duck(), Some(true), "the third sample holds the duck");
+        r.done(third, true);
+        assert_eq!(r.fx.duck(), Some(false));
+    }
+
+    #[test]
+    fn a_cue_playing_holds_the_next_tick_back() {
+        let mut r = Rig::with_cues();
+        r.think(Sound::Triplet);
+        r.clear();
+        r.start("");
+        r.ev(Va::RunStart, &[("url", URL)]);
+        r.ev(Va::SttEnd, &[]);
+        r.ev(Va::IntentStart, &[]);
+        r.timer(Timer::ThinkingCue);
+        let cue = r.fx.last_play();
+        r.clear();
+        r.timer(Timer::ThinkingCue);
+        assert_eq!(r.fx.count(&Call::Cue(TRIPLET.into())), 0, "still sounding");
+        r.done(cue, true);
+        r.timer(Timer::ThinkingCue);
+        assert_eq!(r.fx.count(&Call::Cue(TRIPLET.into())), 1);
+    }
+
+    #[test]
+    fn a_failed_cue_cancels_the_repeats() {
+        let mut r = Rig::with_cues();
+        r.think(Sound::Triplet);
+        r.clear();
+        r.start("");
+        r.ev(Va::RunStart, &[("url", URL)]);
+        r.ev(Va::SttEnd, &[]);
+        r.ev(Va::IntentStart, &[]);
+        r.timer(Timer::ThinkingCue);
+        let cue = r.fx.last_play();
+        r.clear();
+        r.done(cue, false);
+        assert_eq!(r.fx.armed(Timer::ThinkingCue), None);
+        r.timer(Timer::ThinkingCue);
+        assert_eq!(r.fx.count(&Call::Cue(TRIPLET.into())), 0, "no repeat");
+    }
+
+    #[test]
+    fn a_cue_ducks_the_music_like_the_start_earcon() {
+        let mut r = Rig::with_cues();
+        r.think(Sound::Triplet);
+        assert_eq!(r.fx.duck(), Some(true), "the preview ducks");
+        let cue = r.fx.last_play();
+        r.done(cue, true);
+        assert_eq!(r.fx.duck(), Some(false), "idle again, no cue");
+    }
+
+    #[test]
+    fn the_cancel_earcon_survives_the_cue_it_cuts() {
+        let mut r = Rig::loud();
+        r.d.set_thinking_cues(vec![(Sound::Triplet, TRIPLET.to_owned())]);
+        // The selection made before the request: no preview sounds.
+        r.d.restore_thinking_sound(Sound::Triplet);
+        r.clear();
+        r.start("");
+        r.ev(Va::RunStart, &[("url", URL)]);
+        r.ev(Va::SttEnd, &[]);
+        r.ev(Va::IntentStart, &[]);
+        r.timer(Timer::ThinkingCue);
+        assert_eq!(r.fx.count(&Call::Cue(TRIPLET.into())), 1, "the cue sounds");
+        let cue = r.fx.last_play();
+        r.clear();
+        r.button();
+        assert_eq!(r.fx.plays(), [sound(CANCEL)], "the earcon is not cut back");
+        assert_eq!(
+            r.fx.count(&Call::StopPlay(Channel::Announce)),
+            1,
+            "the cue is cut once"
+        );
+        let cut = r.fx.index(&Call::StopPlay(Channel::Announce));
+        let cancel =
+            r.fx.index(&Call::Play(Channel::Announce, vec![CANCEL.to_owned()]));
+        assert!(cut < cancel, "the cut precedes the earcon");
+        let earcon = r.fx.last_play();
+        // The helper reports a replaced track as not played to its end.
+        r.done(cue, false);
+        assert_eq!(
+            r.fx.count(&Call::StopPlay(Channel::Announce)),
+            1,
+            "the late done cuts nothing"
+        );
+        assert_eq!(r.fx.duck(), Some(true), "the earcon still holds the duck");
+        r.done(earcon, true);
+        assert_eq!(r.fx.duck(), Some(false));
+    }
+
+    #[test]
+    fn a_lost_arbitration_blocks_commands_for_its_window() {
+        let mut r = Rig::new(5);
+        r.d.block_commands(2_500, &mut r.fx);
+        assert_eq!(r.fx.armed(Timer::CommandBlock), Some(2_500));
+        r.clear();
+        assert_eq!(
+            r.cmd(VoiceCommand::Stop, true),
+            CommandOutcome::NotForThisStation
+        );
+        assert!(r.fx.calls.is_empty());
+        r.timer(Timer::CommandBlock);
+        assert_eq!(r.cmd(VoiceCommand::Stop, true), CommandOutcome::Done);
+        // A new dialog unblocks the station that lost the last arbitration.
+        r.d.block_commands(2_500, &mut r.fx);
+        assert!(r.start(""));
+        r.timer(Timer::CommandWindow);
+        r.clear();
+        assert_eq!(r.cmd(VoiceCommand::Stop, true), CommandOutcome::InDialog);
+        assert_eq!(r.fx.stops(), 1, "the word acted, not refused");
+    }
+
+    #[test]
+    fn ratings_fire_their_events_while_a_stream_plays() {
+        let mut r = Rig::new(5);
+        assert_eq!(
+            r.cmd_ss(VoiceCommand::Like, false, true),
+            CommandOutcome::Done
+        );
+        assert_eq!(r.fx.voice_commands(), ["like"]);
+        r.clear();
+        assert_eq!(
+            r.cmd_ss(VoiceCommand::Dislike, false, true),
+            CommandOutcome::Done
+        );
+        assert_eq!(r.fx.voice_commands(), ["dislike"]);
+        r.clear();
+        assert_eq!(
+            r.cmd_ss(VoiceCommand::Like, true, false),
+            CommandOutcome::NotForThisStation,
+            "own music is not a Sendspin stream"
+        );
+        assert!(r.fx.voice_commands().is_empty());
+    }
+
+    #[test]
+    fn ratings_do_not_pass_after_the_wake_word_or_in_a_dialog() {
+        let mut r = Rig::woken();
+        r.clear();
+        assert_eq!(
+            r.cmd_ss(VoiceCommand::Like, false, true),
+            CommandOutcome::ToAssist
+        );
+        assert!(r.fx.voice_commands().is_empty());
+
+        let mut r = Rig::loud();
+        r.run_started();
+        r.timer(Timer::CommandWindow);
+        r.clear();
+        assert_eq!(
+            r.cmd_ss(VoiceCommand::Dislike, false, true),
+            CommandOutcome::PartOfRequest
+        );
+        assert!(r.fx.voice_commands().is_empty());
     }
 }
